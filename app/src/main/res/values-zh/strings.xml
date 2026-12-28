@@ -26,6 +26,7 @@
     <string name="toast_downloading">正在下载：%s</string>
     <string name="download_title_active">正在下载</string>
     <string name="download_title_active_bytes">正在下载 · %s</string>
+    <string name="download_title_active_percent">正在下载 · %1$d%% · %2$s / %3$s</string>
     <string name="download_title_active_ratio">正在下载 · %1$s / %2$s</string>
     <string name="download_title_saved_gallery">已保存到相册</string>
     <string name="download_title_saved_file">下载完成</string>
