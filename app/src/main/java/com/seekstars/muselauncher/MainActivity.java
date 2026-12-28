@@ -5944,6 +5944,11 @@ public class MainActivity extends AppCompatActivity {
                 session.downloadedBytes += bytes.length;
                 session.lastActivityAtMs = SystemClock.uptimeMillis();
                 notifyDownloadProgressThrottled(session, false);
+                // gecko35 背压 ack：chunk 已落盘才 ack，JS 窗口放行下一块
+                if (geckoEngine != null) {
+                    geckoEngine.notifyDownloadAck(session.accountId, session.token,
+                            session.downloadedBytes);
+                }
                 return true;
             } catch (Exception e) {
                 Log.w("MuseDownload", "write chunk failed: " + e.getMessage());
@@ -6012,10 +6017,11 @@ public class MainActivity extends AppCompatActivity {
             session.phase = "receiving";
             session.lastActivityAtMs = SystemClock.uptimeMillis();
             session.totalBytes = Math.max(0L, length);
-            downloadExecutor.execute(() -> {
-                // 不再以 map 是否含 token 判活：小文件 onEnd 可能
-                // 已先到（endSeen），session 仍须开 pending 排空
-                // 缓冲再 commit（gecko31 chunk-without-pending 根因）。
+            // gecko35: begin 同步开 pending（不再排 downloadExecutor）。
+            // 桥消息顺序到达，begin 返回前 pendingReady=true，后续
+            // chunk 直接流式写文件；旧版 executor 排队期间 JS 已灌入
+            // >256 块，earlyChunks 溢出（120MB blob 实锤）。
+            {
                 if (session.cancelled) return;
                 try {
                     String cd = (contentDisposition != null && !contentDisposition.isEmpty())
@@ -6061,7 +6067,7 @@ public class MainActivity extends AppCompatActivity {
                     }
                     failDownloadTerminal(session, "open-pending-" + e.getMessage());
                 }
-            });
+            }
         }
 
         @JavascriptInterface
@@ -6093,10 +6099,10 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
             }
-            downloadExecutor.execute(() -> {
-                if (session.cancelled || session.pending == null) return;
-                writeChunkLocked(session, base64Chunk);
-            });
+            // gecko35: chunk 同步直写落盘（桥线程即背压），不再排
+            // executor 堆积；写完 ack 回 JS 放行下一块。
+            if (session.cancelled || session.pending == null) return;
+            writeChunkLocked(session, base64Chunk);
         }
 
         @JavascriptInterface
