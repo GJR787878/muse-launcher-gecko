@@ -4,7 +4,7 @@ plugins {
 
 android {
     namespace 'com.seekstars.muselauncher'
-    compileSdk 36
+    compileSdk 37
 
     defaultConfig {
         applicationId "com.seekstars.muselauncher.diag"
@@ -93,7 +93,7 @@ dependencies {
 }
 
 // GeckoView 162 传递依赖 androidx.core 1.19 要求 compileSdk 37 + AGP 9.1；
-// 本工程 compileSdk 36 + AGP 8.13，强制 core 回 1.18.0（API 兼容，阶段后续升 37 时移除）。
+// 本工程 compileSdk 37 + AGP 8.13，强制 core 回 1.18.0（API 兼容，阶段后续升 37 时移除）。
 configurations.all {
     resolutionStrategy {
         force 'androidx.core:core:1.18.0'
