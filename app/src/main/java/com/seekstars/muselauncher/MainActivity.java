@@ -198,12 +198,10 @@ public class MainActivity extends AppCompatActivity {
     private View edgeSwipe;
     private View mainContentArea;
     private ImageButton btnRailExpand;
-    private ImageButton btnThemeToggle;
     private ImageButton btnFullscreen;
     private ImageButton btnRailAdd;
     private ImageButton btnRailLive;
     private boolean previewLiveEnabled = true;
-    private ImageButton btnDrawerThemeToggle;
     private ImageButton btnDrawerDiagExport;
     private ActivityResultLauncher<Intent> diagPermissionLauncher;
     private ActivityResultLauncher<String> diagSafLauncher;
@@ -873,10 +871,11 @@ public class MainActivity extends AppCompatActivity {
         DiagLog.log("app", "onCreate diag build");
         store = new AccountsStore(this);
         restorePersistedLoginState();
-        darkTheme = store.isDarkTheme();
+        // gecko26: 日间模式移除，全局强制夜间；存量日间偏好覆盖为深色
+        darkTheme = true;
+        store.setDarkTheme(true);
         previewThemeGen = store.getPreviewThemeGen();
-        AppCompatDelegate.setDefaultNightMode(
-                darkTheme ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
+        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES);
         LocaleHelper.applyLanguage(store.getLanguage());
         super.onCreate(savedInstanceState);
 
@@ -909,12 +908,10 @@ public class MainActivity extends AppCompatActivity {
         edgeSwipe = findViewById(R.id.edgeSwipe);
         mainContentArea = findViewById(R.id.mainContentArea);
         btnRailExpand = findViewById(R.id.btnRailExpand);
-        btnThemeToggle = findViewById(R.id.btnThemeToggle);
         btnFullscreen = findViewById(R.id.btnFullscreen);
         btnRailAdd = findViewById(R.id.btnRailAdd);
         btnRailLive = findViewById(R.id.btnRailLive);
         previewLiveEnabled = store.isPreviewLiveEnabled();
-        btnDrawerThemeToggle = findViewById(R.id.btnDrawerThemeToggle);
         btnDrawerDiagExport = findViewById(R.id.btnDrawerDiagExport);
         btnCollapse = findViewById(R.id.btnCollapse);
         railAvatars = findViewById(R.id.railAvatars);
@@ -1126,8 +1123,6 @@ public class MainActivity extends AppCompatActivity {
 
         btnRailExpand.setOnClickListener(v -> drawerLayout.openDrawer(drawerContent));
         btnCollapse.setOnClickListener(v -> drawerLayout.closeDrawer(drawerContent));
-        btnThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
-        btnDrawerThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
         if (btnDrawerDiagExport != null) {
             btnDrawerDiagExport.setOnClickListener(v -> exportDiagLog());
         }
@@ -1802,7 +1797,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void setDarkTheme(boolean dark, boolean showToast) {
-        DiagLog.log("[theme]", "set source=user dark=" + dark + " prev=" + darkTheme);
+        dark = true; // gecko26: 强制夜间，忽略任何日间请求（含外部命令）
+        DiagLog.log("[theme]", "set forced-dark prev=" + darkTheme);
         if (darkTheme == dark) {
             // 同值也强制全量重刷+页面同步，修复已出现的半同步状态
             cachedThemedContext = null;
@@ -1850,8 +1846,6 @@ public class MainActivity extends AppCompatActivity {
             dialog.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
         }
 
-        TextView gsThemeSub = content.findViewById(R.id.gsThemeSub);
-        TextView gsBtnTheme = content.findViewById(R.id.gsBtnTheme);
         TextView gsLangSub = content.findViewById(R.id.gsLangSub);
         TextView gsBtnLangSystem = content.findViewById(R.id.gsBtnLangSystem);
         TextView gsBtnLangZh = content.findViewById(R.id.gsBtnLangZh);
@@ -1864,19 +1858,6 @@ public class MainActivity extends AppCompatActivity {
         TextView gsUpdateSub = content.findViewById(R.id.gsUpdateSub);
         TextView gsBtnCheckUpdate = content.findViewById(R.id.gsBtnCheckUpdate);
         TextView gsBtnClose = content.findViewById(R.id.gsBtnClose);
-
-        // 同步主题文案
-        if (gsThemeSub != null) {
-            gsThemeSub.setText(darkTheme ? R.string.gs_theme_sub_dark : R.string.gs_theme_sub_light);
-        }
-        if (gsBtnTheme != null) {
-            gsBtnTheme.setText(darkTheme ? R.string.gs_theme_btn_to_light : R.string.gs_theme_btn_to_dark);
-            gsBtnTheme.setOnClickListener(v -> {
-                setDarkTheme(!darkTheme, true);
-                dialog.dismiss();
-                showGlobalSettingsDialog();
-            });
-        }
 
         // 同步界面语言
         String curLang = store.getLanguage();
@@ -2762,8 +2743,6 @@ public class MainActivity extends AppCompatActivity {
         if (errorOverlay != null) errorOverlay.setBackgroundColor(chatBg);
         if (splash != null) splash.setBackgroundColor(splashBg);
 
-        int toggleIcon = darkTheme ? R.drawable.ic_sun : R.drawable.ic_moon;
-        String toggleCd = getString(darkTheme ? R.string.cd_theme_to_light : R.string.cd_theme_to_dark);
         ColorStateList iconPrimaryTint = ColorStateList.valueOf(iconPrimary);
         ColorStateList iconSearchTint = ColorStateList.valueOf(iconSearch);
         ColorStateList blueTint = ColorStateList.valueOf(blue);
@@ -2771,12 +2750,6 @@ public class MainActivity extends AppCompatActivity {
         if (btnRailExpand != null) {
             btnRailExpand.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
             btnRailExpand.setImageTintList(iconPrimaryTint);
-        }
-        if (btnThemeToggle != null) {
-            btnThemeToggle.setImageResource(toggleIcon);
-            btnThemeToggle.setContentDescription(toggleCd);
-            btnThemeToggle.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
-            btnThemeToggle.setImageTintList(iconPrimaryTint);
         }
         if (btnFullscreen != null) {
             btnFullscreen.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
@@ -2787,12 +2760,6 @@ public class MainActivity extends AppCompatActivity {
             btnRailAdd.setImageTintList(blueTint);
         }
         refreshLivePreviewButton();
-        if (btnDrawerThemeToggle != null) {
-            btnDrawerThemeToggle.setImageResource(toggleIcon);
-            btnDrawerThemeToggle.setContentDescription(toggleCd);
-            btnDrawerThemeToggle.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
-            btnDrawerThemeToggle.setImageTintList(iconPrimaryTint);
-        }
         if (btnCollapse != null) {
             btnCollapse.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
             btnCollapse.setImageTintList(iconPrimaryTint);
