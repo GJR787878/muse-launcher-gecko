@@ -6247,7 +6247,36 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    /** gecko33：DownloadManager 兜底只对明确文件 URL，禁止 vitals/analytics 类误入。 */
+    private String downloadManagerRejectReason(WebDownloadSession session) {
+        String url = session.url == null ? "" : session.url;
+        String lower = url.toLowerCase(java.util.Locale.ROOT);
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return "non-http-url";
+        if (lower.contains("speed-insights") || lower.contains("/vitals")
+                || lower.contains("analytics") || lower.contains("beacon")
+                || lower.contains("/collect") || lower.contains("/telemetry")
+                || lower.contains("/metrics") || lower.contains("/track")) return "analytics-url";
+        String cd = session.contentDisposition == null ? "" : session.contentDisposition.toLowerCase(java.util.Locale.ROOT);
+        if (cd.contains("attachment")) return null;
+        String mime = session.mimeType == null ? "" : session.mimeType.toLowerCase(java.util.Locale.ROOT);
+        if (mime.startsWith("application/octet-stream") || mime.startsWith("application/pdf")
+                || mime.startsWith("application/zip") || mime.startsWith("application/vnd.android.package-archive")
+                || mime.startsWith("application/x-") || mime.startsWith("image/")
+                || mime.startsWith("audio/") || mime.startsWith("video/")
+                || mime.startsWith("text/csv")) return null;
+        String path = lower.split("[?#]")[0];
+        if (path.matches(".*\\.(apk|zip|rar|7z|tar|gz|pdf|epub|mp3|mp4|mov|png|jpe?g|gif|webp|docx?|xlsx?|pptx?|csv|txt|log|json|bin|dmg|exe|msi)$")) return null;
+        return "not-explicit-file-url";
+    }
+
     private void enqueuePublicDownloadManager(WebDownloadSession session, CookieManager cm) {
+        String reject = downloadManagerRejectReason(session);
+        if (reject != null) {
+            DiagLog.log("[download]", "stage=claim-rejected via=download-manager reason=" + reject
+                    + " mime=" + session.mimeType + " url=" + DiagLog.safeUrl(session.url));
+            toast(getString(R.string.toast_download_failed));
+            return;
+        }
         try {
             MediaDownloadHelper.Destination dest = MediaDownloadHelper.resolveDestination(
                     session.url, session.contentDisposition, session.mimeType, null);
