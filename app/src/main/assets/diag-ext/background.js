@@ -376,6 +376,40 @@
     }
   } catch (e) { diag("download", "downloads listener FAILED " + e.message); }
 
+  // 附件响应兜底：导航响应带 Content-Disposition: attachment
+  // （或 octet-stream）时，Gecko 可能既不触发 downloads.onCreated
+  // 也不走 onExternalResponse（页面当导航处理/子 frame），native
+  // 全程无感。webRequest 看响应头命中即回 native 接管下载；
+  // 与 external-response/downloads 双路靠 native 3s 去重。
+  // 只看 main_frame/sub_frame 导航，不拦 fetch/XHR 附件接口。
+  try {
+    browser.webRequest.onHeadersReceived.addListener(function (details) {
+      try {
+        if (details.type !== "main_frame" && details.type !== "sub_frame") return;
+        var cd = "", ct = "", cl = -1;
+        (details.responseHeaders || []).forEach(function (h) {
+          var n = String(h.name || "").toLowerCase();
+          if (n === "content-disposition") cd = h.value || "";
+          else if (n === "content-type") ct = h.value || "";
+          else if (n === "content-length") cl = parseInt(h.value || "-1", 10);
+        });
+        var isAttachment = /attachment/i.test(cd);
+        var isOctet = /application\/octet-stream/i.test(ct);
+        if (!isAttachment && !isOctet) return;
+        diag("download", "[download] stage=trigger via=attachment-response" +
+          " type=" + details.type + " frameId=" + details.frameId +
+          " cd=" + (cd ? "yes" : "no") + " mime=" + ct +
+          " length=" + cl + " url=" + safeUrl(details.url));
+        send({
+          type: "download-created", downloadId: -1, url: details.url,
+          filename: cd, mime: ct, fileSize: cl, referrer: details.originUrl || ""
+        });
+      } catch (e) {}
+    }, { urls: ["<all_urls>"] }, ["responseHeaders"]);
+  } catch (e) {
+    diag("download", "[download] stage=fail reason=attachment-listener " + e.message);
+  }
+
   // gecko22: 全账号实时小窗只走 tabs.captureTab。content 请求自己所在
   // tab，background 严格用 sender.tab.id 路由（不查 active tab、不激活
   // tab、不挂 session）。manifest 已声明 tabs + <all_urls>；ImageDetails
