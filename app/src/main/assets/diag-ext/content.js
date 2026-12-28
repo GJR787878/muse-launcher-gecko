@@ -21,9 +21,46 @@
 
   function send(obj) {
     try {
-      if (port) { port.postMessage(obj); return; }
-    } catch (e) {}
-    try { browser.runtime.sendNativeMessage("muse_diag", obj); } catch (e) {}
+      if (port) { port.postMessage(obj); return "port"; }
+    } catch (e) {
+      logPostFailure(obj, e);
+    }
+    try { browser.runtime.sendNativeMessage("muse_diag", obj); return "native"; } catch (e) {
+      logPostFailure(obj, e);
+    }
+    return "fail";
+  }
+  var __postFailAt = 0;
+  function logPostFailure(obj, e) {
+    var now = Date.now();
+    if (now - __postFailAt < 5000) return;
+    __postFailAt = now;
+    try {
+      send({ type: "diag", kind: "chain",
+        text: "port-post-failed type=" + String(obj && obj.type || "?") +
+          " method=" + String(obj && obj.method || "-") +
+          " err=" + String(e && e.message || e).slice(0, 120),
+        url: safeUrl(location.href), top: window === window.top });
+    } catch (e2) {}
+  }
+  // gecko40: bridge 消息参数统一 JSON 字符串化（argsJson 单字符串字段）。
+  // gecko39 日志实证：带 number 的 args 数组（onIntentStart/onIntentProgress/
+  // onInterceptBegin）内容脚本发出后原生收不到，纯字符串 args 都能到；
+  // 改用单字符串字段绕开该通道对混合类型数组的传递问题；send 异常留日志，
+  // 便于下次日志确认丢在哪一层（postMessage 抛错 vs 通道静默丢）。
+  function sendBridge(name, method, args) {
+    var json = "[]";
+    try { json = JSON.stringify(args || []); } catch (e) { json = "[]"; }
+    var route = send({ type: "bridge", name: name, method: method, argsJson: json,
+      url: safeUrl(location.href) });
+    // gecko40 取证：MuseDownload 桥（onChunk 除外）记一条发送结果，
+    // 配合原生 [[bridge]] 行定位丢失层：
+    //   route=port 且原生无 [[bridge]] -> GeckoView 端口通道静默丢；
+    //   route=fail 或伴随 port-post-failed -> 发送端异常。
+    if (name === "MuseDownload" && method !== "onChunk" && method !== "onMediaChunk") {
+      diag("chain", "bridge-sent " + name + "." + method + " route=" + route +
+        " jsonLen=" + json.length + " top=" + (window === window.top));
+    }
   }
   function safeUrl(u) {
     try { var x = new URL(String(u), location.href); return x.protocol + "//" + x.host + x.pathname; }
@@ -47,7 +84,7 @@
         var args = Array.prototype.slice.call(arguments);
         if (name === "MuseTask") diag("taskboard", "[taskboard] stage=bridge MuseTask." + m + " len=" + String(args[0] || "").length);
         else if (m !== "onChunk" && m !== "onMediaChunk") diag("bridge", name + "." + m + " (isolated)");
-        send({ type: "bridge", name: name, method: m, args: args, url: safeUrl(location.href) });
+        sendBridge(name, m, args);
       };
     });
     return obj;
@@ -84,8 +121,13 @@
     // WebSocket + 每秒流量汇总（接管画面命脉）
     try {
       var OrigWS = window.WebSocket;
+      var trackedSockets = []; // gecko43: 供 net-control reset-ws 主动重建半死连接
       window.WebSocket = function (url, protocols) {
         var ws = protocols ? new OrigWS(url, protocols) : new OrigWS(url);
+        for (var si = trackedSockets.length - 1; si >= 0; si--) {
+          if (!trackedSockets[si] || trackedSockets[si].readyState === 3) trackedSockets.splice(si, 1);
+        }
+        trackedSockets.push(ws);
         var st = { rx: 0, rxBytes: 0, tx: 0, txBytes: 0, max: 0, bin: 0, txt: 0 };
         emit("ws", "connect " + safe(url));
         ws.addEventListener("open", function () { emit("ws", "open " + safe(url)); });
@@ -354,7 +396,14 @@
       };
       var origOpen = window.open;
       window.open = function (u, target, features) {
-        var reason = u ? dlReason(u, false) : "";
+        var su = String(u || "");
+        // 修复：blob/data 的 window.open 通常是图片/PDF/文档预览，不拦成下载。
+        if (/^(blob|data):/i.test(su)) {
+          emit("download", "[download] stage=window-open-skip reason=blob-preview top=" +
+            (window === window.top) + " url=" + safe(su));
+          return origOpen.apply(window, arguments);
+        }
+        var reason = su ? dlReason(u, false) : "";
         if (reason) {
           emit("download", "[download] stage=click-hit reason=window-open-" + reason +
             " top=" + (window === window.top) + " url=" + safe(u));
@@ -366,7 +415,12 @@
       var origAnchorClick = HTMLAnchorElement.prototype.click;
       HTMLAnchorElement.prototype.click = function () {
         var href = this.href || "";
-        var reason = dlReason(href, this.hasAttribute && this.hasAttribute("download"));
+        var hasDl = !!(this.hasAttribute && this.hasAttribute("download"));
+        // 修复：没有 download 属性的 blob/data 锚点放行给页面预览。
+        if (!hasDl && /^(blob|data):/i.test(String(href))) {
+          return origAnchorClick.apply(this, arguments);
+        }
+        var reason = dlReason(href, hasDl);
         if (reason && !this.isConnected) {
           emit("download", "[download] stage=click-hit reason=anchor-click-" + reason +
             " top=" + (window === window.top) + " url=" + safe(href));
@@ -400,6 +454,24 @@
     window.MuseDownload = bridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed",
       "onInterceptBegin", "onInterceptFailed", "onLongPressImage"]);
     window.MuseDownload.isCancelled = function (token) { return !!cancelledDownloads[token]; };
+
+    // gecko43: 窗口上行卡住时由 native 下发 net-reset，关闭页面世界所有
+    // hatch/其它 WS，让页面自身的重连逻辑重新握手（不刷新页面、不丢草稿）。
+    window.addEventListener("message", function (ev) {
+      var d = ev.data;
+      if (!d || d.__muse !== nonce || d.type !== "net-reset") return;
+      var closed = 0;
+      try {
+        for (var ri = 0; ri < trackedSockets.length; ri++) {
+          var rw = trackedSockets[ri];
+          if (rw && (rw.readyState === 0 || rw.readyState === 1)) {
+            try { rw.close(4000, "muse-net-reset"); closed++; } catch (e) {}
+          }
+        }
+        trackedSockets.length = 0;
+      } catch (e) {}
+      emit("ws", "reset count=" + closed + " reason=" + String(d.reason || "").slice(0, 40));
+    });
 
     // eval 执行器（JsBridge / AutoApprove / 探针统一入口）
     window.addEventListener("message", function (ev) {
@@ -451,6 +523,8 @@
   }, 1500);
 
   // 页面 -> native（diag / eval-result）
+  var wsRxTotal = 0; // gecko40: 页面世界 ws-stat 的 rx 累计，供下载意图进度用
+  window.__museWsRxBytes = function () { return wsRxTotal; };
   window.addEventListener("message", function (ev) {
     if (ev.source !== window) return;
     var d = ev.data;
@@ -460,10 +534,14 @@
         hookInstalled = true;
         diag("chain", "hook-installed confirmed in " + (Date.now() - injectAt) + "ms top=" + (window === window.top));
       }
+      if (d.kind === "ws-stat") {
+        var wm = /rx=\d+\/(\d+)B/.exec(String(d.text || ""));
+        if (wm) wsRxTotal += parseInt(wm[1], 10) || 0;
+      }
       diag(d.kind || "js", d.text || "");
     }
     else if (d.type === "bridge") {
-      send({ type: "bridge", name: d.name, method: d.method, args: d.args, url: safeUrl(location.href) });
+      sendBridge(d.name, d.method, d.args);
     }
     else if (d.type === "download-intent") {
       var dlm = window.__museDownloadModule;
@@ -699,6 +777,89 @@
         } else {
           window.postMessage({ __muse: NONCE, type: "eval", id: msg.id, script: msg.script }, "*");
         }
+      } else if (msg.type === "theme-control") {
+        // CSP 环境下 eval 主题脚本会被拦截（日志 eval-csp-blocked/page=null）。
+        // 这里直接在隔离世界操作 DOM class + localStorage + document.cookie，
+        // 不依赖 eval，配合原生 cookies API + preferredColorScheme 生效。
+        var tm = msg.mode === "dark" ? "dark" : "light";
+        try {
+          var tr = document.documentElement;
+          if (tr) {
+            tr.classList.remove("light", "dark");
+            tr.classList.add(tm);
+            tr.style.colorScheme = tm;
+          }
+          try {
+            var tkeys = ["theme", "color-theme", "colorTheme", "mode", "ui-theme"];
+            for (var ti = 0; ti < tkeys.length; ti++) {
+              var tlv = localStorage.getItem(tkeys[ti]);
+              if (tlv !== null) {
+                try {
+                  var tlo = JSON.parse(tlv);
+                  if (tlo && typeof tlo === "object") {
+                    tlo.mode = tm;
+                    localStorage.setItem(tkeys[ti], JSON.stringify(tlo));
+                  } else {
+                    localStorage.setItem(tkeys[ti], tm);
+                  }
+                } catch (e2) { localStorage.setItem(tkeys[ti], tm); }
+              }
+            }
+          } catch (e3) {}
+          var thost = (location.hostname || "").toLowerCase();
+          var tcookie = "";
+          if (thost === "muse.ai" || thost.indexOf(".muse.ai") >= 0) {
+            var tobj = {};
+            var tparts = (document.cookie || "").split(";");
+            for (var tj = 0; tj < tparts.length; tj++) {
+              var tp = tparts[tj].trim();
+              if (tp.indexOf("theme=") === 0) {
+                try {
+                  var traw = decodeURIComponent(tp.substring(6));
+                  if (traw && traw.charAt(0) === "{") {
+                    var tparsed = JSON.parse(traw);
+                    if (tparsed && typeof tparsed === "object" && !Array.isArray(tparsed)) {
+                      var tks = Object.keys(tparsed);
+                      for (var tk = 0; tk < tks.length; tk++) tobj[tks[tk]] = tparsed[tks[tk]];
+                    }
+                  }
+                } catch (e4) {}
+              }
+            }
+            tobj.mode = tm;
+            try {
+              document.cookie = "theme=; Path=/; Max-Age=0; SameSite=Lax; Secure";
+              document.cookie = "theme=" + encodeURIComponent(JSON.stringify(tobj)) +
+                "; Domain=.muse.ai; Path=/; Max-Age=31536000; SameSite=Lax; Secure";
+              tcookie = "set";
+            } catch (e5) { tcookie = "err"; }
+          }
+          diag("theme", "[theme] dom-sync mode=" + tm +
+            " cls=" + (tr ? (tr.classList.contains("light") ? "light" :
+              tr.classList.contains("dark") ? "dark" : "none") : "no-root") +
+            " cookie=" + (tcookie || "-") +
+            " top=" + (window === window.top));
+        } catch (e) {
+          diag("theme", "[theme] dom-sync failed " + String(e && e.message || e));
+        }
+        if (msg.id) send({ type: "eval-result", id: msg.id,
+          result: tm, kind: "string", error: null, url: safeUrl(location.href) });
+      } else if (msg.type === "theme-probe") {
+        var pr = document.documentElement;
+        var pcls = pr ? (pr.classList.contains("dark") ? "dark" :
+          pr.classList.contains("light") ? "light" : "none") : "none";
+        send({ type: "eval-result", id: msg.id, result: pcls, kind: "string",
+          error: null, url: safeUrl(location.href) });
+      } else if (msg.type === "net-control") {
+        var ncAction = String(msg.action || "");
+        if (ncAction === "reset-ws") {
+          if (!hookInstalled) {
+            diag("chain", "net-control reset-ws skipped hook=no reason=" + String(msg.reason || "").slice(0, 60));
+          } else {
+            window.postMessage({ __muse: NONCE, type: "net-reset", reason: String(msg.reason || "") }, "*");
+            diag("chain", "net-control reset-ws forwarded reason=" + String(msg.reason || "").slice(0, 60));
+          }
+        }
       } else if (msg.type === "download-control") {
         var dl = window.__museDownloadModule;
         diag("download", "[download] stage=recv control-received" +
@@ -710,9 +871,8 @@
         } catch (e) {
           diag("download", "[download] stage=fail control-FAILED " + e.message);
           // 回 native 走 onFetchFailed：http 原生重下兜底，blob 报错
-          send({ type: "bridge", name: "MuseDownload", method: "onFetchFailed",
-            args: [String(msg.token || ""), "control-failed:" + e.message],
-            url: safeUrl(location.href) });
+          sendBridge("MuseDownload", "onFetchFailed",
+            [String(msg.token || ""), "control-failed:" + e.message]);
         }
         send({ type: "download-ack", url: safeUrl(location.href) });
       } else if (msg.type === "download-ack-chunk") {
@@ -830,6 +990,7 @@
   // hello：native 据此只把顶层 frame 的 port 注册为 eval 通道，
   // 避免 iframe（cvm 等）后连接覆盖顶层 port 导致探针/自动同意脚本落进 iframe。
   send({ type: "content-hello", top: window === window.top, url: safeUrl(location.href),
+    bridgeProto: 2,
     hookInstalled: hookInstalled, autoapproveModule: !!(window.__museAutoApprove),
     quotaModule: !!(window.__museQuotaProbe),
     taskprobeModule: !!(window.__museTaskProbe),

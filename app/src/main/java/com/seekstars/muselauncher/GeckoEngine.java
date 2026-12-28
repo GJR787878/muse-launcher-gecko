@@ -172,6 +172,9 @@ public final class GeckoEngine {
     private final AtomicLong evalSeq = new AtomicLong(1L);
     private final Map<Long, ValueCallback<String>> pendingEvals = new ConcurrentHashMap<>();
     private final Map<Long, Consumer<JSONObject>> pendingCommands = new ConcurrentHashMap<>();
+    // gecko46: 页面重载/真窗口重挂期间 content port 会短暂断开；记录每账号
+    // 最新目标主题，port 回来(content-hello)立即补发，不再静默丢弃。
+    private final Map<Long, Boolean> desiredThemeByAccount = new ConcurrentHashMap<>();
 
     private GeckoResult<GeckoSession.PromptDelegate.PromptResponse> pendingFileResult;
     private GeckoSession.PromptDelegate.FilePrompt pendingFilePrompt;
@@ -1114,27 +1117,87 @@ public final class GeckoEngine {
                 c.put("expirationDate", System.currentTimeMillis() / 1000L + 31536000L);
                 org.json.JSONArray arr = new org.json.JSONArray();
                 arr.put(c);
-                importCookiesDetailed(accountId, "https://muse.ai/", arr, resp ->
-                        DiagLog.log("[theme]", "cookie-api acct=" + accountId
-                                + " dark=" + dark
-                                + " ok=" + (resp != null && resp.optBoolean("ok"))
-                                + " store=" + (resp != null
-                                        ? resp.optString("storeIdUsed", "?") : "timeout")
-                                + " domain=" + (resp != null
-                                        ? resp.optString("domainUsed", "?") : "?")
-                                + " attempts=" + (resp != null
-                                        ? resp.optInt("attempts", -1) : -1)
-                                + " error=" + (resp != null
-                                        ? DiagLog.sanitize(resp.optString("error", ""))
-                                        : "timeout")));
+                importCookiesDetailed(accountId, "https://muse.ai/", arr, resp -> {
+                    DiagLog.log("[theme]", "cookie-api acct=" + accountId
+                            + " dark=" + dark
+                            + " ok=" + (resp != null && resp.optBoolean("ok"))
+                            + " store=" + (resp != null
+                                    ? resp.optString("storeIdUsed", "?") : "timeout")
+                            + " domain=" + (resp != null
+                                    ? resp.optString("domainUsed", "?") : "?")
+                            + " attempts=" + (resp != null
+                                    ? resp.optInt("attempts", -1) : -1)
+                            + " error=" + (resp != null
+                                    ? DiagLog.sanitize(resp.optString("error", ""))
+                                    : "timeout"));
+                    // gecko45: eval 主题脚本在 Muse CSP 下会被拦（历史日志 page=null /
+                    // eval-csp-blocked）。改为等 cookie 写入完成后下发 theme-control，
+                    // 由 content.js 在隔离世界直接切 DOM class/localStorage/cookie。
+                    themeControl(accountId, dark);
+                });
             } catch (Exception e) {
                 DiagLog.log("[theme]", "cookie-api acct=" + accountId
                         + " FAILED " + e.getClass().getSimpleName());
+                themeControl(accountId, dark);
             }
-            eval(accountId, ThemeCookieHelper.buildDomThemeSyncScript(dark), value ->
-                    DiagLog.log("[theme]", "verify acct=" + accountId + " dark=" + dark
-                            + " page=" + DiagLog.sanitize(String.valueOf(value))));
         });
+    }
+
+    /** gecko45: 免 eval 读取页面当前主题 class（供切换后预览抓帧校验）。 */
+    public void probeThemeClass(long accountId, ValueCallback<String> callback) {
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        if (port == null) {
+            if (callback != null) callback.onReceiveValue(null);
+            return;
+        }
+        long id = evalSeq.getAndIncrement();
+        if (callback != null) {
+            pendingEvals.put(id, callback);
+            mainHandler.postDelayed(() -> {
+                ValueCallback<String> cb = pendingEvals.remove(id);
+                if (cb != null) cb.onReceiveValue(null);
+            }, EVAL_TIMEOUT_MS);
+        }
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "theme-probe");
+            msg.put("id", id);
+            port.postMessage(msg);
+        } catch (Exception e) {
+            pendingEvals.remove(id);
+            if (callback != null) callback.onReceiveValue(null);
+        }
+    }
+
+    /** gecko45: 免 eval 主题同步（CSP 安全），content.js 直接操作 DOM。
+     *  gecko46: 记录目标主题；port 暂不可用时排队，content-hello 时补发。 */
+    public void themeControl(long accountId, boolean dark) {
+        desiredThemeByAccount.put(accountId, dark);
+        postThemeControl(accountId, dark, "theme-control");
+    }
+
+    private boolean postThemeControl(long accountId, boolean dark, String source) {
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        if (port == null) {
+            DiagLog.log("[theme]", "dom-sync queued acct=" + accountId
+                    + " dark=" + dark + " reason=no-port source=" + source);
+            return false;
+        }
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "theme-control");
+            msg.put("mode", dark ? "dark" : "light");
+            port.postMessage(msg);
+            DiagLog.log("[theme]", "dom-sync sent acct=" + accountId
+                    + " dark=" + dark + " source=" + source);
+            return true;
+        } catch (Exception e) {
+            DiagLog.log("[theme]", "dom-sync FAILED acct=" + accountId + " "
+                    + e.getClass().getSimpleName() + " source=" + source);
+            return false;
+        }
     }
 
     // ---------- 消息分发 ----------
@@ -1195,6 +1258,23 @@ public final class GeckoEngine {
                 }
             };
 
+    /** gecko40: bridge 参数解码。新协议用单字符串 argsJson，旧协议 args 数组兜底。 */
+    static JSONArray parseBridgeArgs(@Nullable JSONObject msg) {
+        if (msg == null) return new JSONArray();
+        String json = msg.optString("argsJson", "");
+        if (json != null && !json.isEmpty()) {
+            try {
+                return new JSONArray(json);
+            } catch (Exception e) {
+                DiagLog.log("[gecko]", "bridge argsJson parse-fail err="
+                        + e.getClass().getSimpleName() + " len=" + json.length()
+                        + " method=" + DiagLog.sanitize(msg.optString("method")));
+            }
+        }
+        JSONArray args = msg.optJSONArray("args");
+        return args != null ? args : new JSONArray();
+    }
+
     private void handleExtensionMessage(@NonNull JSONObject msg, @Nullable GeckoSession sender,
                                         @Nullable WebExtension.Port port) {
         String type = msg.optString("type");
@@ -1204,8 +1284,13 @@ public final class GeckoEngine {
                 boolean top = msg.optBoolean("top");
                 if (top && sender != null && port != null) {
                     contentPorts.put(sender, port);
+                    Boolean wantTheme = desiredThemeByAccount.get(accountId);
+                    if (wantTheme != null) {
+                        postThemeControl(accountId, wantTheme, "content-ready");
+                    }
                 }
                 DiagLog.log("[chain]", "content-hello acct=" + accountId + " top=" + top
+                        + " bridgeProto=" + msg.optInt("bridgeProto", 1)
                         + " hookInstalled=" + msg.optBoolean("hookInstalled")
                         + " autoapproveModule=" + msg.optBoolean("autoapproveModule")
                         + " quotaModule=" + msg.optBoolean("quotaModule")
@@ -1218,7 +1303,10 @@ public final class GeckoEngine {
             }
             case "diag": {
                 String kind = msg.optString("kind");
-                String text = kind + " " + DiagLog.sanitize(msg.optString("text"));
+                String rawDiagText = msg.optString("text");
+                // gecko42: 每窗口网络自动监控（被动，不额外请求/线程）
+                WindowNetMonitor.onDiag(accountId, kind, rawDiagText);
+                String text = kind + " " + DiagLog.sanitize(rawDiagText);
                 if (text.length() > 700) text = text.substring(0, 700);
                 String tag = "autoapprove".equals(kind) ? "[autoapprove]"
                         : "briefing".equals(kind) ? "[briefing]"
@@ -1231,14 +1319,19 @@ public final class GeckoEngine {
                 break;
             }
             case "bridge": {
+                // gecko40: 优先读 argsJson（JSON 字符串）；旧版 args 数组兜底。
+                boolean hasJson = msg.has("argsJson") && !msg.isNull("argsJson")
+                        && !msg.optString("argsJson").isEmpty();
+                JSONArray args = parseBridgeArgs(msg);
                 if (!"onChunk".equals(msg.optString("method"))
                         && !"onMediaChunk".equals(msg.optString("method"))) {
                     DiagLog.log("[bridge]", "acct=" + accountId + " "
-                            + msg.optString("name") + "." + msg.optString("method"));
+                            + msg.optString("name") + "." + msg.optString("method")
+                            + " argc=" + args.length()
+                            + " src=" + (hasJson ? "json" : "array"));
                 }
-                JSONArray args = msg.optJSONArray("args");
                 host.onBridgeEvent(accountId, msg.optString("name"),
-                        msg.optString("method"), args != null ? args : new JSONArray());
+                        msg.optString("method"), args);
                 break;
             }
             case "eval-result": {
@@ -1830,6 +1923,43 @@ public final class GeckoEngine {
     public void loadUri(long accountId, @NonNull String url) {
         GeckoSession s = sessions.get(accountId);
         if (s != null) s.loadUri(url);
+    }
+
+    /** gecko44: 刷新指定账号窗口（保留其登录态/cookie，仅重建页面与连接）。 */
+    public void reloadAccount(long accountId) {
+        GeckoSession s = sessions.get(accountId);
+        if (s == null) {
+            DiagLog.log("[netmon]", "action=reload-window dropped acct=" + accountId + " reason=no-session");
+            return;
+        }
+        try {
+            s.reload();
+            DiagLog.log("[netmon]", "action=reload-window sent acct=" + accountId);
+        } catch (Exception e) {
+            DiagLog.log("[netmon]", "action=reload-window FAILED acct=" + accountId + " "
+                    + e.getClass().getSimpleName());
+        }
+    }
+
+    /** gecko43: 让指定账号页面的页面世界关闭并重建所有 WebSocket（上行卡住自动恢复用）。 */
+    public void netReset(long accountId, @NonNull String reason) {
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        if (port == null) {
+            DiagLog.log("[netmon]", "action=net-reset dropped acct=" + accountId + " reason=no-port");
+            return;
+        }
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "net-control");
+            msg.put("action", "reset-ws");
+            msg.put("reason", reason == null ? "" : reason);
+            port.postMessage(msg);
+            DiagLog.log("[netmon]", "action=net-reset sent acct=" + accountId + " reason=" + reason);
+        } catch (Exception e) {
+            DiagLog.log("[netmon]", "action=net-reset FAILED acct=" + accountId + " "
+                    + e.getClass().getSimpleName());
+        }
     }
 
     public void setActive(long accountId, boolean active) {

@@ -25,7 +25,7 @@
 // createObjectURL/anchor-click/window-open/trigger/begin/end/fail。
 (function () {
   'use strict';
-  var VERSION = '2.7'; // gecko38 WS 真实百分比+下载降载
+  var VERSION = '2.8'; // gecko40 argsJson 桥 + ws-stat 意图进度 + 自报发送结果
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
   var CHUNK = 1048576; // gecko36: 1MB 块减少桥往返
@@ -164,6 +164,14 @@
   // menuitem/a 点击。background 侧：CD attachment 响应 weak 即可
   // 接管，octet/文件类 content-type 须 strong（防误拦普通 API）。
   var STRONG_INTENT_RE = /下载|download|保存|导出|export|附件|attachment|\bsave\b/i;
+  // 动作语义判定：带「查看/打开/预览/播放」且没有下载词时是预览动作，
+  // 不能仅凭文件名（尤其 jpg/pdf/docx 等）当成下载意图；扩展名不再单独触发 strong。
+  var DOWNLOAD_ACTION_RE = /(下载|保存|导出|\bdownload\b|\bsave\b|\bexport\b)/i;
+  var PREVIEW_ACTION_RE = /(查看|打开|预览|播放|\bview\b|\bopen\b|\bpreview\b|\bplay\b)/i;
+  function isPreviewAction(text) {
+    var s = String(text || '').trim();
+    return !!s && PREVIEW_ACTION_RE.test(s) && !DOWNLOAD_ACTION_RE.test(s);
+  }
   var FILE_NAME_RE = /[^\s\/\\:*?"<>|]+\.(apk|zip|rar|7z|tar|gz|bz2|xz|pdf|docx?|xlsx?|pptx?|csv|txt|md|json|xml|mp3|mp4|mov|mkv|avi|wav|flac|png|jpe?g|gif|webp|svg|epub|mobi|dmg|exe|msi|deb|rpm|iso|bin)\b/i;
   var intent = null; // {id, at, strong, text, filename, claimedBy}
   function intentAgeMs() { return intent ? Date.now() - intent.at : -1; }
@@ -243,7 +251,17 @@
     });
   }
   // gecko38: noise WS rx 累计（页面世界 hook 计数，见 installPageHooks）
+  // gecko40: 页面世界 websocket-rx hook 已在 gecko39 移除（Xray length 崩溃），
+  // 改用 content.js 对 ws-stat 的 rx 累计（window.__museWsRxBytes），此处仅兜底。
   var wsRxBytes = 0;
+  function currentWsRx() {
+    try {
+      if (typeof window.__museWsRxBytes === 'function') {
+        return Number(window.__museWsRxBytes()) || 0;
+      }
+    } catch (e) {}
+    return wsRxBytes;
+  }
   var intentProgressTimer = null;
   function parseSizeText(el) {
     // 附件卡片附近找文件大小文本（115 MB / 1.2 GB / 512 KB）
@@ -275,7 +293,7 @@
     intentProgressTimer = setInterval(function () {
       if (!intent || intent.id !== it.id || intent.claimedBy ||
           intentAgeMs() > STRONG_INTENT_WINDOW_MS) { stopIntentProgress(); return; }
-      var transferred = Math.max(0, wsRxBytes - baseline);
+      var transferred = Math.max(0, currentWsRx() - baseline);
       if (transferred === lastSent) return;
       lastSent = transferred;
       var b = bridge();
@@ -300,21 +318,13 @@
       strong: intent.strong, at: intent.at, windowMs: intentWindowMs()
     });
     if (intent.strong) scheduleDomDiff(intent.id, btnEl || null);
-    // 强意图立即弹「准备下载 0%」横幅，不再无声无息等命中
-    if (intent.strong) {
-      var totalBytes = parseSizeText(btnEl || null);
-      intent.totalBytes = totalBytes;
-      dlog('stage=intent-progress-start id=' + intent.id +
-        ' total=' + totalBytes + ' wsBaseline=' + wsRxBytes);
-      var b = bridge();
-      if (b && typeof b.onIntentStart === 'function') {
-        try { b.onIntentStart(intent.id, intent.filename || '', totalBytes); }
-        catch (e) { dlog('stage=fail reason=intent-banner ' + (e && e.message)); }
-      } else {
-        dlog('stage=fail reason=intent-banner-bridge-missing');
-      }
-      startIntentProgress(intent, wsRxBytes, totalBytes);
-    }
+    // 修复：点击即弹横幅 + 用 WS 收包字节冒充下载进度，会把「查看图片/PDF」
+    // 等预览按钮显示成一直下载的 3.5MB。现在意图窗只做静默匹配，横幅只由
+    // 真实下载入口（anchor-click / intercept / fetch-attachment）触发。
+    dlog('stage=intent-armed id=' + intent.id +
+      ' strong=' + intent.strong +
+      ' file=' + (intent.filename || '-') +
+      ' note=waiting-real-download');
     return intent;
   }
   // 本模块任一路接管时认领意图并通知 background 抑制其余路
@@ -365,7 +375,7 @@
     }
     // 点击即弹横幅（不等首 chunk）：native 先建占位 session 显示 0%
     if (beginMode === 'intercept' && typeof b.onInterceptStart === 'function') {
-      try { b.onInterceptStart(token, url, filename || ''); } catch (e) {}
+      try { b.onInterceptStart(token, url, filename || '', '', 0); } catch (e) {}
     }
     var began = false;
     function begin(ct, cd, length) {
@@ -464,7 +474,7 @@
       return;
     }
     if (typeof b.onInterceptStart === 'function') {
-      try { b.onInterceptStart(token, blobUrl, filename || ''); } catch (e) {}
+      try { b.onInterceptStart(token, blobUrl, filename || '', mime || '', size || 0); } catch (e) {}
     }
     var began = false;
     function begin(length) {
@@ -617,11 +627,10 @@
       }
       var intentText = btnText || aText;
       var nameMatch = (btn || a) ? FILE_NAME_RE.exec(intentText) : null;
-      // gecko36 强意图只认按钮/菜单项文本精确匹配（或文件名），
-      // 不再对任意文本做包含匹配。
-      var exactStrong = /^(下载|保存|导出|download|save|export)$/i
-        .test((btnText || '').trim());
-      var strong = exactStrong || !!nameMatch;
+      // 修复：只有明确的下载动作词才是 strong；「查看/打开/预览/播放」以及
+      // 仅含文件名的附件/图片按钮都是 weak，绝不自动认领预览 blob 或弹横幅。
+      var previewAction = isPreviewAction(intentText);
+      var strong = DOWNLOAD_ACTION_RE.test(intentText) && !previewAction;
       if (clickLogAllowed(strong || !!reason)) {
         dlog('stage=click n=' + clickSeen + ' target=' + targetTag +
           ' text=[' + targetText + ']' +
@@ -633,14 +642,29 @@
       }
       if (ev.defaultPrevented) return;
       if (a && reason) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        dlog('stage=click-hit reason=' + reason + ' scheme=' + schemeOf(href) +
-          ' top=' + (window === window.top) + ' trusted=' + !!ev.isTrusted +
-          ' url=' + safeUrl(href));
-        startIntercept(href, hasDownload ? (a.getAttribute('download') || '') : '',
-          'click-intercept-' + reason);
-        return;
+        var aScheme = schemeOf(href);
+        // 修复：预览语义链接，以及没有 download 属性的 blob/data 链接，
+        // 放行给页面/引擎处理（PDF/文档预览常用 blob 打开，不能一律拦截成下载）。
+        // 仅凭扩展名的链接（尤其附件名本身就是链接文本）也可能是预览入口，
+        // 没有 download 属性/下载动作词时不强拦，交给页面跳转或引擎下载事件。
+        var ambiguousFileLink = !hasDownload && reason === 'file-ext' && !strong;
+        if (!hasDownload && (previewAction || ambiguousFileLink ||
+            aScheme === 'blob' || aScheme === 'data')) {
+          dlog('stage=click-miss reason=' +
+            (previewAction ? 'preview-link' :
+              (ambiguousFileLink ? 'file-link-maybe-preview' : 'blob-preview-link')) +
+            ' scheme=' + aScheme + ' top=' + (window === window.top) +
+            ' url=' + safeUrl(href));
+        } else {
+          ev.preventDefault();
+          ev.stopPropagation();
+          dlog('stage=click-hit reason=' + reason + ' scheme=' + aScheme +
+            ' top=' + (window === window.top) + ' trusted=' + !!ev.isTrusted +
+            ' url=' + safeUrl(href));
+          startIntercept(href, hasDownload ? (a.getAttribute('download') || '') : '',
+            'click-intercept-' + reason);
+          return;
+        }
       }
       if (a) {
         dlog('stage=click-miss reason=no-download-feature scheme=' +
@@ -766,18 +790,17 @@
       ' claimedBy=' + (intent && intent.claimedBy || '-') +
       ' top=' + (window === window.top));
     if (!reason) return false;
-    // 媒体 blob 无 a[download] 文件名不认领（同 createObjectURL
-    // 收紧规则）；带文件名（filename 非空）才放行媒体真下载。
-    if (schemeOf(href) === 'blob' && !filename) {
+    // 修复：任何 blob/data 链接没有 a[download] 文件名都不认领；预览
+    // （图片/PDF/文档/音视频）常以 blob 链接打开，只有带文件名的真实下载
+    // 动作才接管，避免点「查看」被偷偷保存一份预览 blob。
+    if ((schemeOf(href) === 'blob' || schemeOf(href) === 'data') && !filename) {
       var rec0 = blobMap[href];
       var t0 = rec0 && rec0.type
         ? String(rec0.type).split(';')[0].trim().toLowerCase() : '';
-      if (/^(image|video|audio)\//.test(t0)) {
-        dlog('stage=claim-rejected reason=media-blob-no-filename type=' + t0 +
-          ' intentAgeMs=' + intentAgeMs() +
-          ' top=' + (window === window.top));
-        return false;
-      }
+      dlog('stage=claim-rejected reason=blob-no-filename type=' + (t0 || '-') +
+        ' intentAgeMs=' + intentAgeMs() +
+        ' top=' + (window === window.top));
+      return false;
     }
     var name = filename || (intent && intent.filename) || '';
     // pendingBlob 同 URL：采用 a[download] 文件名立即接管
@@ -812,6 +835,13 @@
       ' intentAgeMs=' + intentAgeMs() +
       ' top=' + (window === window.top));
     if (!reason) return false;
+    // 修复：window.open(blob/data) 多为图片/PDF 预览，不是下载。
+    if (schemeOf(url) === 'blob' || schemeOf(url) === 'data') {
+      dlog('stage=window-open-skip reason=blob-preview scheme=' +
+        schemeOf(url) + ' top=' + (window === window.top) +
+        ' url=' + safeUrl(url));
+      return false;
+    }
     if (intent && intent.claimedBy && intentAgeMs() <= intentWindowMs()) {
       dlog('stage=dedup-suppressed via=window-open reason=claimed-by-' +
         intent.claimedBy + ' url=' + safeUrl(url));
@@ -875,7 +905,7 @@
     function ensureBegin() {
       if (began || !b) return;
       began = true;
-      try { b.onInterceptStart(token, url, filename); } catch (e) {}
+      try { b.onInterceptStart(token, url, filename, mime || '', 0); } catch (e) {}
       try { b.onInterceptBegin(token, url, filename, mime || '', '', 0); } catch (e) {}
       dlog('stage=begin via=showSaveFilePicker file=' + filename);
     }

@@ -12,6 +12,11 @@
     <string name="drawer_footnote">每个账号使用完全隔离的存储环境，登录后状态持久保留，账号之间互不串数据。</string>
     <string name="drawer_footnote_short">各账号独立隔离存储 · 互不串数据</string>
     <string name="status_logged">已登录 · 独立环境</string>
+    <string name="status_net_ok">● 网络正常</string>
+    <string name="status_net_checking">● 网络检测中</string>
+    <string name="status_net_reconnecting">● 网络重连中</string>
+    <string name="status_net_offline">● 网络异常</string>
+    <string name="status_net_stuck">● 发送卡住</string>
     <string name="status_not_logged">未登录 · 无痕环境</string>
     <string name="empty_title">还没有 Muse 账号</string>
     <string name="empty_sub">每个账号都是一个完全隔离的无痕环境</string>
@@ -29,7 +34,7 @@
     <string name="download_title_waiting">等待文件传输 · %d秒</string>
     <string name="download_title_intent_timeout">下载超时：未收到文件</string>
     <string name="download_title_active_bytes">正在下载 · %s</string>
-    <string name="download_title_active_percent">正在下载 · %1$d%% · %2$s / %3$s</string>
+    <string name="download_title_active_percent">正在下载 · %2$s / %3$s · %1$d%%</string>
     <string name="download_title_active_ratio">正在下载 · %1$s / %2$s</string>
     <string name="download_title_saved_gallery">已保存到相册</string>
     <string name="download_title_saved_file">下载完成</string>

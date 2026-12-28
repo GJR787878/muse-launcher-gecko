@@ -15,7 +15,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.7-isolated';
+  var VERSION = '1.8-isolated';
   if (window.__museTaskProbe && window.__museTaskProbe.version === VERSION) {
     return;
   }
@@ -34,6 +34,9 @@
   var RE_SEND_BTN = /(send|submit|发送|提交|重试|重新生成|regenerate|retry|arrow-up|paper-plane)/i;
   var RE_REVIEW_WORD = /^(允许|允许一次|仅允许一次|始终允许|总是允许|永远允许|始终允许此站点|总是允许此站点|审核|批准|allow|allow once|always allow|always allow this site|approve|review)$/i;
   var RE_IGNORE_URL = /\.(js|css|png|jpg|jpeg|webp|svg|woff2?|ico|map)(\?|$)|telemetry|analytics|beacon|metrics|heartbeat|favicon/i;
+  // gecko43: 发送卡住标记（页面气泡下方状态文字），持续出现才上报
+  var RE_SEND_STUCK = /(仍在发送中|未确认送达|发送失败|failed\s+to\s+send|not\s+delivered|still\s+sending)/i;
+  var SEND_STUCK_MS = 30000;
 
   var running = false;
   var pollTimer = null;
@@ -50,6 +53,8 @@
   var lastDomChangedAt = 0;
   var lastObservedUrl = '';
   var lastHeartbeatAt = 0;
+  var sendStuckSince = 0;
+  var sendStuckActive = false;
 
   function norm(s) {
     return (s || '').replace(/\s+/g, ' ').trim();
@@ -233,6 +238,39 @@
     return false;
   }
 
+
+  function hasSendStuckMarker() {
+    try {
+      var main = document.querySelector('main') || document.body;
+      if (!main) return false;
+      var txt = String(main.innerText || main.textContent || '');
+      var tail = txt.length > 3000 ? txt.slice(-3000) : txt;
+      return RE_SEND_STUCK.test(tail);
+    } catch (e) { return false; }
+  }
+
+  function clearSendStuck(reason) {
+    var was = sendStuckActive;
+    sendStuckSince = 0;
+    sendStuckActive = false;
+    if (was) diagLog('stage=send-clear reason=' + (reason || '-') + ' title=' + String(currentTitle || '').slice(0, 48));
+  }
+
+  function checkSendStuck(now) {
+    var marker = hasSendStuckMarker();
+    if (marker) {
+      if (!sendStuckSince) sendStuckSince = now;
+      if (!sendStuckActive && now - sendStuckSince >= SEND_STUCK_MS) {
+        sendStuckActive = true;
+        diagLog('stage=send-stuck elapsed=' + (now - sendStuckSince) + ' title=' + String(currentTitle || '').slice(0, 48));
+      }
+    } else if (sendStuckActive) {
+      clearSendStuck('marker-gone');
+    } else {
+      sendStuckSince = 0;
+    }
+  }
+
   function extractLastSnippet() {
     var main = document.querySelector('main') || document.body;
     if (!main || !main.querySelectorAll) return '';
@@ -281,6 +319,7 @@
     lastDomChangedAt = now;
     lastStreamActivityAt = now;
     lastHeartbeatAt = now;
+    clearSendStuck('new-task');
     startActiveTracking();
     emit({ type: 'started', source: source || 'send', url: href, title: currentTitle, summary: '正在生成回复…' });
   }
@@ -355,6 +394,7 @@
     if (!running || !taskActive) return;
     var now = Date.now();
     var href = window.location ? window.location.href : '';
+    checkSendStuck(now);
 
     if (inFlightStreams > 0 && (now - lastStreamActivityAt) >= STREAM_STALE_MS) {
       inFlightStreams = 0;
@@ -392,11 +432,14 @@
     var elapsed = now - taskStartedAt;
     var domQuiet = now - lastDomChangedAt;
     var netQuiet = now - lastStreamActivityAt;
+    // gecko44: 页面仍有「仍在发送中/未确认送达」时不判完成，避免断链后被 dom-quiet 误判
+    if (hasSendStuckMarker()) return;
     if (elapsed >= MIN_ACTIVE_MS && ((domQuiet >= QUIET_COMPLETE_MS && netQuiet >= 2500) || domQuiet >= QUIET_FALLBACK_MS)) {
       diagLog('stage=probe-complete reason=dom-quiet elapsed=' + elapsed
         + ' domQuiet=' + domQuiet + ' netQuiet=' + netQuiet + ' inFlight=' + inFlightStreams);
       var doneUrl = href || currentTaskUrl;
       var doneTitle = currentTitle;
+      clearSendStuck('completed');
       taskActive = false;
       currentTitle = '';
       reviewReportedForTask = false;
@@ -432,6 +475,7 @@
     diagLog('stage=probe-stop');
     running = false;
     taskActive = false;
+    clearSendStuck('stop');
     currentTitle = '';
     reviewReportedForTask = false;
     inFlightStreams = 0;

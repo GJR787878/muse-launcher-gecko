@@ -356,11 +356,11 @@ public class AccountsStore {
 
     /** 默认夜间模式，切到日间存 "light"，切回夜间存 "dark" */
     public boolean isDarkTheme() {
-        return true; // gecko26: 日间模式移除，恒夜间
+        return !"light".equals(prefs.getString(KEY_THEME, "dark"));
     }
 
     public void setDarkTheme(boolean dark) {
-        prefs.putString(KEY_THEME, "dark"); // gecko26: 强制深色落盘
+        prefs.putString(KEY_THEME, dark ? "dark" : "light");
     }
 
     /** gecko14: 小窗预览帧的主题世代号，每次切日夜 +1 并持久化。

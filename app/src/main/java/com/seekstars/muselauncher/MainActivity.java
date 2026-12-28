@@ -236,6 +236,14 @@ public class MainActivity extends AppCompatActivity {
     // 竞态会把旧文件读回内存，在途抓帧/异步保存也会在清缓存后回写旧帧）。
     private volatile long previewThemeGen;
     private volatile long previewThemeCaptureDoneGen = -1L;
+    // gecko46: 切主题后按账号并行校验 DOM class；校验通过即抓帧，
+    // 不再只抓当前账号导致其他小窗一直等切窗才刷新。
+    private final java.util.Set<Long> themePreviewVerifiedAccounts = new java.util.HashSet<>();
+    private final java.util.Set<Long> themeProbeInFlightAccounts = new java.util.HashSet<>();
+    // gecko46: 记录每账号已按哪个主题世代+哪个 session 写入过 cookie；
+    // 切窗时同世代同 session 直接跳过重复 cookie API 往返。
+    private long themeSyncGeneration = 1L;
+    private final Map<Long, String> themeSyncTokens = new ConcurrentHashMap<>();
     private final Map<Long, Bitmap> previewCache = new ConcurrentHashMap<>();
     private final Map<Long, Long> previewCacheGen = new ConcurrentHashMap<>();
     private final Map<Long, List<ImageView>> previewViews = new ConcurrentHashMap<>();
@@ -651,6 +659,8 @@ public class MainActivity extends AppCompatActivity {
     private ImageView globalSettingsIcon;
     private TextView globalSettingsTitle;
     private TextView globalSettingsBadge;
+    private ImageButton btnThemeToggle;
+    private ImageButton btnDrawerThemeToggle;
     private int autoApproveLevel;
     private Dialog globalSettingsDialog;
     private View updateBadgeDot;
@@ -882,17 +892,57 @@ public class MainActivity extends AppCompatActivity {
 
     private final Runnable probeStep = this::probeStep;
 
+    // gecko42: 每窗口网络自动监控（被动复用 diag ws/fetch 事件；5s 一次轻量评估）
+    private final Map<Long, TextView> accountNetViews = new HashMap<>();
+    // gecko44: 发送卡住自动恢复策略调整（gecko43 日志实证：主动关 WS 会让页面
+    // 进入 60s 重连退避，反而更慢）。改为：卡住 >=90s 且 WS 确实没有 open 连接时，
+    // 才刷新该窗口一次；仅刷新页面保留登录态，不关/不删账号数据。
+    private final Map<Long, Long> netStuckLastReloadAt = new HashMap<>();
+    private final WindowNetMonitor.Listener netMonitorListener =
+            (accountId, status, detail) -> {
+                updateAccountNetBadge(accountId, status);
+                if (status != WindowNetMonitor.STUCK && status != WindowNetMonitor.OFFLINE) {
+                    netStuckLastReloadAt.remove(accountId);
+                }
+            };
+    private final Runnable netMonitorTick = new Runnable() {
+        @Override
+        public void run() {
+            try { WindowNetMonitor.tick(); } catch (Exception ignored) {}
+            try { autoRecoverStuckWindows(); } catch (Exception ignored) {}
+            mainHandler.postDelayed(this, 5000L);
+        }
+    };
+
+    private void autoRecoverStuckWindows() {
+        java.util.List<Long> stuck = WindowNetMonitor.stuckAccounts();
+        if (stuck == null || stuck.isEmpty()) return;
+        long now = SystemClock.elapsedRealtime();
+        for (Long id : stuck) {
+            if (id == null) continue;
+            long stuckSince = WindowNetMonitor.stuckSince(id);
+            if (stuckSince < 0 || now - stuckSince < 90000L) continue;
+            if (!WindowNetMonitor.channelDown(id)) continue;
+            Long last = netStuckLastReloadAt.get(id);
+            if (last != null && now - last < 120000L) continue;
+            netStuckLastReloadAt.put(id, now);
+            DiagLog.log("[netmon]", "acct=" + id + " action=reload-window reason=stuck90s-channel-down "
+                    + "stuckAgeMs=" + (now - stuckSince));
+            if (geckoEngine != null) geckoEngine.reloadAccount(id);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         DiagLog.init(this);
         DiagLog.log("app", "onCreate diag build");
         store = new AccountsStore(this);
         restorePersistedLoginState();
-        // gecko26: 日间模式移除，全局强制夜间；存量日间偏好覆盖为深色
-        darkTheme = true;
-        store.setDarkTheme(true);
+        // gecko45: 恢复日间/夜间切换，按用户上次选择启动；切换时不重建 Activity
+        darkTheme = store.isDarkTheme();
         previewThemeGen = store.getPreviewThemeGen();
-        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES);
+        AppCompatDelegate.setDefaultNightMode(
+                darkTheme ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
         LocaleHelper.applyLanguage(store.getLanguage());
         super.onCreate(savedInstanceState);
 
@@ -902,6 +952,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         setContentView(R.layout.activity_main);
+        WindowNetMonitor.addListener(netMonitorListener);
+        mainHandler.postDelayed(netMonitorTick, 5000L);
         webViews = new LruAccountRegistry<>(resolveWebViewCapacity());
         checkStoreNotice();
         if (multiProfileSupported) {
@@ -925,11 +977,13 @@ public class MainActivity extends AppCompatActivity {
         edgeSwipe = findViewById(R.id.edgeSwipe);
         mainContentArea = findViewById(R.id.mainContentArea);
         btnRailExpand = findViewById(R.id.btnRailExpand);
+        btnThemeToggle = findViewById(R.id.btnThemeToggle);
         btnFullscreen = findViewById(R.id.btnFullscreen);
         btnRailAdd = findViewById(R.id.btnRailAdd);
         btnRailLive = findViewById(R.id.btnRailLive);
         previewLiveEnabled = store.isPreviewLiveEnabled();
         btnDrawerDiagExport = findViewById(R.id.btnDrawerDiagExport);
+        btnDrawerThemeToggle = findViewById(R.id.btnDrawerThemeToggle);
         btnCollapse = findViewById(R.id.btnCollapse);
         railAvatars = findViewById(R.id.railAvatars);
         applyRailWidth();
@@ -1140,6 +1194,12 @@ public class MainActivity extends AppCompatActivity {
 
         btnRailExpand.setOnClickListener(v -> drawerLayout.openDrawer(drawerContent));
         btnCollapse.setOnClickListener(v -> drawerLayout.closeDrawer(drawerContent));
+        if (btnThemeToggle != null) {
+            btnThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
+        }
+        if (btnDrawerThemeToggle != null) {
+            btnDrawerThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
+        }
         if (btnDrawerDiagExport != null) {
             btnDrawerDiagExport.setOnClickListener(v -> exportDiagLog());
         }
@@ -1743,20 +1803,11 @@ public class MainActivity extends AppCompatActivity {
         return Math.round((railWidthDp - 28) * 0.6f);
     }
 
-    private void clearPreviewCacheForTheme() {
+    /** gecko46: 切主题不再清空当前已显示的小窗缩略图。保留旧世代内存帧
+     * 作为占位，等所有存活账号抓到新主题帧后逐个替换，避免先闪成
+     * 占位块/旧图停留；旧世代文件异步清理，不回读。 */
+    private void beginThemePreviewRefresh() {
         int n = previewCache.size();
-        previewCache.clear();
-        previewCacheGen.clear();
-        previewFrameSig.clear();
-        previewLastSaveAtMs.clear();
-        // 屏幕上已挂的旧帧立即撤下，换 themed 占位，不等重渲染
-        for (List<ImageView> imgs : previewViews.values()) {
-            for (ImageView img : imgs) img.setImageBitmap(null);
-        }
-        for (List<TextView> phs : previewPlaceholders.values()) {
-            for (TextView ph : phs) ph.setVisibility(View.VISIBLE);
-        }
-        // 文件按世代命名，旧世代文件即使还没删完也不会被读回；异步清理即可
         final String keepSuffix = "-g" + previewThemeGen + ".jpg";
         new Thread(() -> {
             try {
@@ -1768,58 +1819,98 @@ public class MainActivity extends AppCompatActivity {
             } catch (Exception ignored) {
             }
         }, "preview-clear").start();
-        DiagLog.log("[theme]", "preview-cache-cleared entries=" + n + " dark=" + darkTheme
+        DiagLog.log("[theme]", "preview-cache-kept entries=" + n + " dark=" + darkTheme
                 + " themeGen=" + previewThemeGen);
     }
 
-    /** gecko14: 切主题后等页面 DOM 真正切到目标主题再抓帧，避免把
-     *  重绘前的旧主题帧缓存下来（残留白页/深色块）。多次重试，
-     *  始终不匹配则放弃本次抓帧，保留占位，绝不缓存旧主题帧。 */
+    /** gecko46: 切主题后对全部存活 session 并行探测 DOM 主题，匹配即
+     *  各自抓一帧（不只当前账号），真窗口/当前主区无需抓帧；port 未就绪
+     *  时重发并交给 GeckoEngine 排队，content 恢复后立即补发。 */
     private void scheduleThemePreviewCapture(final long gen) {
-        long[] delays = {1200L, 3000L, 5500L};
+        themePreviewVerifiedAccounts.clear();
+        themeProbeInFlightAccounts.clear();
+        previewThemeCaptureDoneGen = -1L;
+        final long[] delays = {350L, 900L, 1800L, 3200L, 5500L, 8500L};
         for (int i = 0; i < delays.length; i++) {
             final int attempt = i + 1;
             mainHandler.postDelayed(() -> {
-                if (gen != previewThemeGen || previewThemeCaptureDoneGen == gen) return;
-                if (store == null) return;
-                long acct = store.getCurrentId();
-                if (acct < 0 || geckoEngine == null) return;
-                String expected = darkTheme ? "dark" : "light";
-                geckoEngine.eval(acct,
-                        "(function(){var r=document.documentElement;"
-                                + "return r?(r.classList.contains('dark')?'dark'"
-                                + ":r.classList.contains('light')?'light':'none'):'none';})()",
-                        value -> {
-                            if (gen != previewThemeGen || previewThemeCaptureDoneGen == gen) return;
-                            String pageTheme = value == null ? ""
-                                    : value.replace("\"", "").trim();
-                            if (expected.equals(pageTheme)) {
-                                if (captureCurrentPreview("theme-change", true)) {
-                                    previewThemeCaptureDoneGen = gen;
-                                }
+                if (gen != previewThemeGen) return;
+                if (previewThemeCaptureDoneGen == gen) return;
+                if (store == null || geckoEngine == null) return;
+                java.util.List<Long> ids = geckoEngine.sessionAccountIds();
+                for (final Long acctObj : ids) {
+                    final long acct = acctObj;
+                    if (themePreviewVerifiedAccounts.contains(acct)
+                            || themeProbeInFlightAccounts.contains(acct)) continue;
+                    Account rec = store.findById(acct);
+                    if (rec == null || rec.hibernated || !geckoEngine.hasSession(acct)) continue;
+                    final String expected = darkTheme ? "dark" : "light";
+                    themeProbeInFlightAccounts.add(acct);
+                    geckoEngine.probeThemeClass(acct, value -> {
+                        themeProbeInFlightAccounts.remove(acct);
+                        if (gen != previewThemeGen || store == null || geckoEngine == null) return;
+                        String pageTheme = value == null ? ""
+                                : value.replace("\"", "").trim();
+                        final long current = store.getCurrentId();
+                        if (expected.equals(pageTheme)) {
+                            boolean mounted = geckoEngine.isTrueWindowMounted(acct);
+                            if (mounted || acct == current) {
+                                themePreviewVerifiedAccounts.add(acct);
                                 DiagLog.log("[preview]", "theme-verify ok acct=" + acct
                                         + " pageTheme=" + pageTheme + " themeGen=" + gen
-                                        + " attempt=" + attempt);
+                                        + " attempt=" + attempt + " live="
+                                        + (mounted ? "truewindow" : "main"));
+                            } else if (captureAccountPreview(acct, "theme-change", true)) {
+                                themePreviewVerifiedAccounts.add(acct);
+                                DiagLog.log("[preview]", "theme-verify ok acct=" + acct
+                                        + " pageTheme=" + pageTheme + " themeGen=" + gen
+                                        + " attempt=" + attempt + " capture=started");
                             } else {
-                                // 页面还没切过来：补发 DOM 主题同步，等下一轮重试
-                                syncThemeCookie(acct);
-                                DiagLog.log("[preview]", "theme-verify mismatch acct=" + acct
-                                        + " pageTheme=" + pageTheme + " expected=" + expected
-                                        + " themeGen=" + gen + " attempt=" + attempt
-                                        + (attempt >= 3 ? " give-up placeholder-kept" : " retry"));
+                                DiagLog.log("[preview]", "theme-verify ok acct=" + acct
+                                        + " pageTheme=" + pageTheme + " themeGen=" + gen
+                                        + " attempt=" + attempt + " capture=busy retry");
                             }
-                        });
+                        } else {
+                            // 页面还没切过来/port 暂缺：记录目标主题，重发并等下一轮
+                            geckoEngine.themeControl(acct, darkTheme);
+                            DiagLog.log("[preview]", "theme-verify mismatch acct=" + acct
+                                    + " pageTheme=" + (pageTheme.isEmpty() ? "none" : pageTheme)
+                                    + " expected=" + expected
+                                    + " themeGen=" + gen + " attempt=" + attempt
+                                    + (attempt >= delays.length ? " give-up placeholder-kept" : " retry"));
+                        }
+                        maybeFinishThemePreviewVerify(gen);
+                    });
+                }
+                maybeFinishThemePreviewVerify(gen);
             }, delays[i]);
         }
     }
 
+    private void maybeFinishThemePreviewVerify(long gen) {
+        if (gen != previewThemeGen || previewThemeCaptureDoneGen == gen) return;
+        if (store == null || geckoEngine == null) return;
+        int total = 0;
+        for (Long id : geckoEngine.sessionAccountIds()) {
+            Account a = store.findById(id);
+            if (a == null || a.hibernated || !geckoEngine.hasSession(id)) continue;
+            total++;
+            if (!themePreviewVerifiedAccounts.contains(id)) return;
+        }
+        if (total > 0) {
+            previewThemeCaptureDoneGen = gen;
+            DiagLog.log("[preview]", "theme-verify done themeGen=" + gen
+                    + " accounts=" + total);
+        }
+    }
+
     private void setDarkTheme(boolean dark, boolean showToast) {
-        dark = true; // gecko26: 强制夜间，忽略任何日间请求（含外部命令）
-        DiagLog.log("[theme]", "set forced-dark prev=" + darkTheme);
+        DiagLog.log("[theme]", "set source=user dark=" + dark + " prev=" + darkTheme);
         if (darkTheme == dark) {
             // 同值也强制全量重刷+页面同步，修复已出现的半同步状态
             cachedThemedContext = null;
             applyThemeToNativeUi();
+            themeSyncGeneration++;
             syncThemeToAllWebViews();
             return;
         }
@@ -1832,14 +1923,13 @@ public class MainActivity extends AppCompatActivity {
         // themedContext 手工刷色，不依赖 AppCompat 夜间模式重建。
         DiagLog.log("[theme]", "set dark=" + dark + " appcompat-recreate=skipped"
                 + " sessions=" + (geckoEngine != null ? geckoEngine.sessionCount() : -1));
-        // gecko13: 小窗预览图是旧主题下抓的页面截图，日间横屏会整排深色块
-        // （竖屏无小窗故正常）。切换主题清预览缓存，当前账号延迟重抓。
-        // gecko14: 世代号先 +1 并持久化，在途旧帧/旧文件全部作废；
-        // 重抓改为页面主题确认后再抓，不再固定延迟盲抓。
+        // gecko46: 小窗保留旧帧直到新主题帧抓到；全员并行校验/抓帧；
+        // 横屏真窗口模式不重建左栏卡片，避免 GeckoView 摘挂造成页面重绘空窗。
         previewThemeGen++;
         store.setPreviewThemeGen(previewThemeGen);
-        clearPreviewCacheForTheme();
-        applyThemeToNativeUi();
+        themeSyncGeneration++;
+        beginThemePreviewRefresh();
+        applyThemeToNativeUi(false);
         syncThemeToAllWebViews();
         scheduleThemePreviewCapture(previewThemeGen);
         if (showToast) {
@@ -1875,6 +1965,23 @@ public class MainActivity extends AppCompatActivity {
         TextView gsUpdateSub = content.findViewById(R.id.gsUpdateSub);
         TextView gsBtnCheckUpdate = content.findViewById(R.id.gsBtnCheckUpdate);
         TextView gsBtnClose = content.findViewById(R.id.gsBtnClose);
+
+        // 外观主题（恢复日间/夜间入口）
+        TextView gsThemeSub = content.findViewById(R.id.gsThemeSub);
+        TextView gsBtnTheme = content.findViewById(R.id.gsBtnTheme);
+        if (gsThemeSub != null) {
+            gsThemeSub.setText(darkTheme
+                    ? R.string.gs_theme_sub_dark : R.string.gs_theme_sub_light);
+        }
+        if (gsBtnTheme != null) {
+            gsBtnTheme.setText(darkTheme
+                    ? R.string.gs_theme_btn_to_light : R.string.gs_theme_btn_to_dark);
+            gsBtnTheme.setOnClickListener(v -> {
+                setDarkTheme(!darkTheme, true);
+                dialog.dismiss();
+                showGlobalSettingsDialog();
+            });
+        }
 
         // 同步界面语言
         String curLang = store.getLanguage();
@@ -2709,6 +2816,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void applyThemeToNativeUi() {
+        applyThemeToNativeUi(true);
+    }
+
+    /** gecko46: rebuildRail=false 时横屏小窗栏保留现有 View 树（尤其真窗口
+     *  GeckoView 不摘挂），原位刷新主题色；抽屉列表正常重建。 */
+    private void applyThemeToNativeUi(boolean rebuildRail) {
         Context tc = themedContext();
         // gecko22: 关键色走显式 palette（darkTheme 真源），drawable/次级色
         // 走 application-config themedContext；两路同源，不再半白半黑。
@@ -2780,6 +2893,21 @@ public class MainActivity extends AppCompatActivity {
         if (btnCollapse != null) {
             btnCollapse.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
             btnCollapse.setImageTintList(iconPrimaryTint);
+        }
+        int themeToggleIcon = darkTheme ? R.drawable.ic_sun : R.drawable.ic_moon;
+        String themeToggleCd = getString(darkTheme
+                ? R.string.cd_theme_to_light : R.string.cd_theme_to_dark);
+        if (btnThemeToggle != null) {
+            btnThemeToggle.setImageResource(themeToggleIcon);
+            btnThemeToggle.setContentDescription(themeToggleCd);
+            btnThemeToggle.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
+            btnThemeToggle.setImageTintList(iconPrimaryTint);
+        }
+        if (btnDrawerThemeToggle != null) {
+            btnDrawerThemeToggle.setImageResource(themeToggleIcon);
+            btnDrawerThemeToggle.setContentDescription(themeToggleCd);
+            btnDrawerThemeToggle.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_btn));
+            btnDrawerThemeToggle.setImageTintList(iconPrimaryTint);
         }
         if (drawerTitle != null) drawerTitle.setTextColor(textPrimary);
         if (accCount != null) accCount.setTextColor(textMuted);
@@ -2931,7 +3059,11 @@ public class MainActivity extends AppCompatActivity {
                 + " text=" + String.format("#%06X", textPrimary & 0xFFFFFF)
                 + " icon=" + String.format("#%06X", iconPrimary & 0xFFFFFF)
                 + " surfaces=rail,railIcons,railScroll,drawer,drawerList,main,cards,icons,placeholder,badge");
-        renderAccounts();
+        if (rebuildRail || !railPreviewMode) {
+            renderAccounts();
+        } else {
+            renderAccounts(false);
+        }
     }
 
     private CookieManager getCookieManagerForAccount(long accountId) {
@@ -2951,6 +3083,15 @@ public class MainActivity extends AppCompatActivity {
 
     private void syncThemeCookie(long accountId) {
         if (USE_GECKO && geckoEngine != null) {
+            // gecko46: 同主题世代 + 同 session 已经写过 cookie 时跳过，
+            // 避免每次切窗都重复 4 次 cookie 存储尝试（每次白等 0.2~0.5s）。
+            String token = themeSyncGeneration + ":" + geckoEngine.sessionCreatedAtMs(accountId);
+            if (token.equals(themeSyncTokens.get(accountId))) {
+                DiagLog.log("[theme]", "cookie-sync skip acct=" + accountId
+                        + " gen=" + themeSyncGeneration + " same-session=true");
+                return;
+            }
+            themeSyncTokens.put(accountId, token);
             // gecko18: cookies API 写 theme cookie + DOM 同步（原版双写等价）
             geckoEngine.setThemeCookie(accountId, darkTheme);
             return;
@@ -3499,8 +3640,14 @@ public class MainActivity extends AppCompatActivity {
                             bridge.onFetchFailed(args.optString(0), args.optString(1));
                             break;
                         case "onInterceptStart":
-                            bridge.onInterceptStart(args.optString(0), args.optString(1),
-                                    args.optString(2));
+                            if (args.length() > 3) {
+                                bridge.onInterceptStartExt(args.optString(0), args.optString(1),
+                                        args.optString(2), args.optString(3),
+                                        args.optLong(4));
+                            } else {
+                                bridge.onInterceptStart(args.optString(0), args.optString(1),
+                                        args.optString(2));
+                            }
                             break;
                         case "onInterceptBegin":
                             bridge.onInterceptBegin(args.optString(0), args.optString(1),
@@ -3962,8 +4109,12 @@ public class MainActivity extends AppCompatActivity {
                     String cmsg = consoleMessage.message() == null
                             ? "" : consoleMessage.message();
                     if (cmsg.startsWith("__DIAG__ ")) {
-                        DiagLog.log("diag-js", "acct=" + a.id + " "
-                                + cmsg.substring("__DIAG__ ".length()));
+                        String rawDiag = cmsg.substring("__DIAG__ ".length());
+                        DiagLog.log("diag-js", "acct=" + a.id + " " + rawDiag);
+                        int sp = rawDiag.indexOf(' ');
+                        String dkind = sp > 0 ? rawDiag.substring(0, sp) : rawDiag;
+                        String dtext = sp > 0 ? rawDiag.substring(sp + 1) : "";
+                        WindowNetMonitor.onDiag(a.id, dkind, dtext);
                     } else if (DiagLog.isNoiseConsole(cmsg)) {
                         DiagLog.logNoiseSuppressed();
                     } else {
@@ -4954,6 +5105,8 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        try { WindowNetMonitor.removeListener(netMonitorListener); } catch (Exception ignored) {}
+        mainHandler.removeCallbacks(netMonitorTick);
         stopPreviewRealtime("onDestroy", true);
         stopWindowUsageSampling();
         if (geckoEngine != null) {
@@ -5837,7 +5990,7 @@ public class MainActivity extends AppCompatActivity {
             session.totalBytes = Math.max(0L, totalBytes);
             activeWebDownloads.put(intentId, session);
             DiagLog.log("[download]", "stage=intent-start acct=" + accountId
-                    + " id=" + intentId + " file=" + name);
+                    + " id=" + intentId + " file=" + name + " total=" + totalBytes);
             runOnUiThread(() -> showDownloadPreparingBanner(intentId, name));
             scheduleDownloadWatchdog(session);
         }
@@ -5863,22 +6016,39 @@ public class MainActivity extends AppCompatActivity {
          *  onInterceptBegin 到达时复用同一 session。 */
         @JavascriptInterface
         public void onInterceptStart(String token, String url, String filename) {
+            onInterceptStartWith(token, url, filename, null, 0L, false);
+        }
+
+        /** gecko40: 扩展版 onInterceptStart，携 mime/length，横幅一开始就带总大小。 */
+        @JavascriptInterface
+        public void onInterceptStartExt(String token, String url, String filename,
+                                        String mime, long length) {
+            onInterceptStartWith(token, url, filename, mime, length, true);
+        }
+
+        private void onInterceptStartWith(String token, String url, String filename,
+                                          String mime, long length, boolean ext) {
             if (token == null || url == null || activeWebDownloads.containsKey(token)) return;
             long accountId = bridgeAccountId >= 0 ? bridgeAccountId
                     : (store != null ? store.getCurrentId() : -1L);
             supersedeIntentPlaceholder(accountId, "intercept-start");
             MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
-                    url, filename, null, null);
+                    url, filename, mime, null);
             WebDownloadSession session = new WebDownloadSession(
-                    token, accountId, url, null, START_URL, filename, null,
+                    token, accountId, url, null, START_URL, filename,
+                    mime != null && !mime.isEmpty() ? mime : null,
                     null, "", store != null ? store.getDownloadTreeUri() : "",
                     preview.fileName);
             session.phase = "intercept-start";
+            if (length > 0) session.totalBytes = length;
             activeWebDownloads.put(token, session);
             DiagLog.log("[download]", "stage=intercept-start acct=" + accountId
                     + " scheme=" + downloadScheme(url) + " file=" + preview.fileName
+                    + " mime=" + preview.mimeType + " length=" + length
+                    + " ext=" + ext
                     + " url=" + DiagLog.safeUrl(url));
-            runOnUiThread(() -> showDownloadProgressBanner(token, preview.fileName, 0L, 0L));
+            final long total = Math.max(0L, length);
+            runOnUiThread(() -> showDownloadProgressBanner(token, preview.fileName, 0L, total));
             scheduleDownloadWatchdog(session);
         }
 
@@ -5889,6 +6059,14 @@ public class MainActivity extends AppCompatActivity {
                                      String contentType, String contentDisposition,
                                      long length) {
             if (token == null || url == null) return;
+            WebDownloadSession existing = activeWebDownloads.get(token);
+            if (existing != null && existing.beginSeen) {
+                // gecko40: chunk 兜底已先行 onBegin，忽略迟到的 onInterceptBegin
+                DiagLog.log("[download]", "stage=intercept-begin-ignored acct="
+                        + existing.accountId + " reason=already-begun file="
+                        + existing.displayName);
+                return;
+            }
             long accountId = bridgeAccountId >= 0 ? bridgeAccountId
                     : (store != null ? store.getCurrentId() : -1L);
             String cd = (contentDisposition != null && !contentDisposition.isEmpty())
@@ -5982,9 +6160,16 @@ public class MainActivity extends AppCompatActivity {
         private boolean writeChunkLocked(WebDownloadSession session, String base64Chunk) {
             try {
                 byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                boolean firstChunk = session.downloadedBytes == 0L;
                 session.pending.write(bytes);
                 session.downloadedBytes += bytes.length;
                 session.lastActivityAtMs = SystemClock.uptimeMillis();
+                if (firstChunk) {
+                    // gecko40 取证：首块落盘（证明 begin/pending 已就绪进入写盘阶段）
+                    DiagLog.log("[download]", "stage=chunk-write-first acct=" + session.accountId
+                            + " bytes=" + bytes.length + " total=" + session.totalBytes
+                            + " file=" + session.displayName);
+                }
                 notifyDownloadProgressThrottled(session, false);
                 // gecko35 背压 ack：chunk 已落盘才 ack，JS 窗口放行下一块
                 if (geckoEngine != null) {
@@ -6117,6 +6302,7 @@ public class MainActivity extends AppCompatActivity {
             WebDownloadSession session = activeWebDownloads.get(token);
             if (session == null || session.cancelled || base64Chunk == null) return;
             boolean ready;
+            boolean fallbackBegin = false;
             synchronized (session) {
                 if (session.beginFailed) return;
                 ready = session.pendingReady;
@@ -6137,9 +6323,23 @@ public class MainActivity extends AppCompatActivity {
                     if (session.earlyChunks.size() == 1) {
                         DiagLog.log("[download]", "stage=chunk-buffered acct="
                                 + session.accountId + " beginSeen=" + session.beginSeen);
+                        // gecko40: begin 桥消息丢失兜底 —— 占位 session 已带
+                        // mime/length，收到块仍无 begin 时直接按占位参数补开。
+                        fallbackBegin = !session.beginSeen
+                                && ("intercept-start".equals(session.phase)
+                                || "intercept-begin".equals(session.phase));
                     }
-                    return;
                 }
+            }
+            if (!ready) {
+                if (fallbackBegin) {
+                    DiagLog.log("[download]", "stage=begin-fallback acct=" + session.accountId
+                            + " phase=" + session.phase + " file=" + session.displayName
+                            + " total=" + session.totalBytes);
+                    onBegin(session.token, session.mimeType, session.contentDisposition,
+                            session.totalBytes);
+                }
+                return;
             }
             // gecko35: chunk 同步直写落盘（桥线程即背压），不再排
             // executor 堆积；写完 ack 回 JS 放行下一块。
@@ -7958,6 +8158,12 @@ public class MainActivity extends AppCompatActivity {
     // ---------- 渲染 ----------
 
     private void renderAccounts() {
+        renderAccounts(true);
+    }
+
+    /** gecko46: rebuildRail=false 保留左侧小窗栏现有 View 树并原位刷主题色，
+     *  避免切日夜时摘挂真窗口 GeckoView 导致页面重绘空窗/重新加载。 */
+    private void renderAccounts(boolean rebuildRail) {
         if (railAvatars == null || accountList == null) return;
         Context tc = themedContext();
         // 每次重渲染都同帧刷容器色，避免配置变化/主题切换后旧 XML 色残留。
@@ -7966,15 +8172,18 @@ public class MainActivity extends AppCompatActivity {
         View railScroll = (View) railAvatars.getParent();
         if (railScroll != null) railScroll.setBackgroundColor(themeRailBg());
         accountList.setBackgroundColor(themeDrawerBg());
-        railAvatars.removeAllViews();
+        if (rebuildRail) {
+            railAvatars.removeAllViews();
+            previewViews.clear();
+            previewPlaceholders.clear();
+            previewBadges.clear();
+            trueWindowShownThisRender.clear();
+        }
         accountList.removeAllViews();
-        previewViews.clear();
-        previewPlaceholders.clear();
-        previewBadges.clear();
-        trueWindowShownThisRender.clear();
+        accountNetViews.clear();
         String q = query();
         int[] shownRef = new int[]{0};
-        Set<Long> pooledIds = renderMergedPoolsInSidebar(tc, q, shownRef);
+        Set<Long> pooledIds = renderMergedPoolsInSidebar(tc, q, shownRef, rebuildRail);
         int shown = shownRef[0];
         List<Account> hibernatedList = new ArrayList<>();
         for (Account a : store.all()) {
@@ -7985,35 +8194,83 @@ public class MainActivity extends AppCompatActivity {
                 hibernatedList.add(a);
                 continue;
             }
-            railAvatars.addView(makeRailAvatar(tc, a));
+            if (rebuildRail) railAvatars.addView(makeRailAvatar(tc, a));
             accountList.addView(makeDrawerRow(tc, a));
         }
         if (!hibernatedList.isEmpty()) {
             accountList.addView(makeDrawerHibernatedGroupCard(tc, hibernatedList, !q.isEmpty()));
         }
-        // gecko23: 本轮没展示真窗口的账号（切到主区/竖屏/关实时/过滤/
-        // 休眠/删号）摘下 session，防 detached view 继续渲染耗电或双挂。
-        if (geckoEngine != null) {
-            java.util.List<Long> deadTrueWindows = new ArrayList<>();
-            for (Map.Entry<Long, org.mozilla.geckoview.GeckoView> en
-                    : trueWindowViews.entrySet()) {
-                if (store.findById(en.getKey()) == null) {
-                    geckoEngine.unmountTrueWindow(en.getKey(), en.getValue(),
-                            "account-deleted");
-                    deadTrueWindows.add(en.getKey());
-                } else if (!trueWindowShownThisRender.contains(en.getKey())
-                        && geckoEngine.isTrueWindowMounted(en.getKey())) {
-                    geckoEngine.unmountTrueWindow(en.getKey(), en.getValue(),
-                            "not-shown-render");
+        if (rebuildRail) {
+            // gecko23: 本轮没展示真窗口的账号（切到主区/竖屏/关实时/过滤/
+            // 休眠/删号）摘下 session，防 detached view 继续渲染耗电或双挂。
+            if (geckoEngine != null) {
+                java.util.List<Long> deadTrueWindows = new ArrayList<>();
+                for (Map.Entry<Long, org.mozilla.geckoview.GeckoView> en
+                        : trueWindowViews.entrySet()) {
+                    if (store.findById(en.getKey()) == null) {
+                        geckoEngine.unmountTrueWindow(en.getKey(), en.getValue(),
+                                "account-deleted");
+                        deadTrueWindows.add(en.getKey());
+                    } else if (!trueWindowShownThisRender.contains(en.getKey())
+                            && geckoEngine.isTrueWindowMounted(en.getKey())) {
+                        geckoEngine.unmountTrueWindow(en.getKey(), en.getValue(),
+                                "not-shown-render");
+                    }
                 }
+                for (Long dead : deadTrueWindows) trueWindowViews.remove(dead);
             }
-            for (Long dead : deadTrueWindows) trueWindowViews.remove(dead);
+        } else {
+            restyleRailThemeInPlace(tc);
         }
         accCount.setText(getString(R.string.accounts_count_fmt, store.all().size()));
         emptyState.setVisibility(store.all().isEmpty() ? View.VISIBLE : View.GONE);
         updateStandbyVisibility();
         drawerEmpty.setVisibility(!q.isEmpty() && shown == 0 ? View.VISIBLE : View.GONE);
         updateBackToMuseButton();
+    }
+
+    /** gecko46: 横屏小窗栏原位换色（不重建卡片、不摘挂 GeckoView）。 */
+    private void restyleRailThemeInPlace(Context tc) {
+        if (railAvatars == null) return;
+        restyleThemedTree(railAvatars, tc);
+    }
+
+    private void restyleThemedTree(View v, Context tc) {
+        if (v == null) return;
+        Object tagObj = v.getTag();
+        if (tagObj instanceof String) {
+            String tag = (String) tagObj;
+            if ("theme_rail_card".equals(tag)) {
+                v.setBackground(themeCardDrawable(false));
+            } else if ("theme_rail_card_active".equals(tag)) {
+                v.setBackground(themeCardDrawable(true));
+            } else if ("theme_pool_card".equals(tag)) {
+                v.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_row));
+            } else if ("theme_pool_card_active".equals(tag)) {
+                v.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_row_active));
+            } else if ("theme_text_primary".equals(tag) && v instanceof TextView) {
+                ((TextView) v).setTextColor(themeTextPrimary());
+            } else if ("theme_text_muted".equals(tag) && v instanceof TextView) {
+                ((TextView) v).setTextColor(themeTextMuted());
+            } else if ("theme_preview_frame".equals(tag)) {
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(themeCardBg());
+                bg.setCornerRadius(dp(10));
+                v.setBackground(bg);
+            } else if ("theme_placeholder".equals(tag) && v instanceof TextView) {
+                TextView ph = (TextView) v;
+                ph.setTextColor(themeTextMuted());
+                ph.setBackgroundColor(themeCardBg());
+            } else if (tag.startsWith("preview_badge:") && v instanceof TextView) {
+                stylePreviewBadge((TextView) v, tag.substring("preview_badge:".length()));
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                restyleThemedTree(g.getChildAt(i), tc);
+            }
+        }
     }
 
     private void refreshTaskBoardVisibility() {
@@ -8364,6 +8621,7 @@ public class MainActivity extends AppCompatActivity {
     /** 预览来源角标：真截图不显示；DOM/静态明确标注，不假装截图实时。 */
     private void stylePreviewBadge(TextView badge, String source) {
         if (badge == null) return;
+        badge.setTag("preview_badge:" + (source == null ? "" : source));
         String text = null;
         if ("dom-fallback".equals(source)) text = getString(R.string.preview_badge_dom);
         else if ("static".equals(source)) text = getString(R.string.preview_badge_static);
@@ -8402,6 +8660,7 @@ public class MainActivity extends AppCompatActivity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(6), dp(6), dp(6), dp(6));
         card.setBackground(themeCardDrawable(active));
+        card.setTag(active ? "theme_rail_card_active" : "theme_rail_card");
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.topMargin = dp(3);
@@ -8418,6 +8677,7 @@ public class MainActivity extends AppCompatActivity {
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         status.setText(ss);
         status.setTextColor(themeTextPrimary());
+        status.setTag("theme_text_primary");
         status.setTextSize(11f);
         status.setMaxLines(1);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -8431,6 +8691,7 @@ public class MainActivity extends AppCompatActivity {
             TextView quota = new TextView(this);
             quota.setText(qs.weeklyLabel + (qs.tokenLabel.isEmpty() ? "" : " · " + qs.tokenLabel));
             quota.setTextColor(themeTextMuted());
+            quota.setTag("theme_text_muted");
             quota.setTextSize(10f);
             quota.setMaxLines(1);
             quota.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -8517,6 +8778,7 @@ public class MainActivity extends AppCompatActivity {
         }
         trueWindowShownThisRender.add(a.id);
         FrameLayout frame = new FrameLayout(this);
+        frame.setTag("theme_preview_frame");
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(themeCardBg());
         bg.setCornerRadius(dp(10));
@@ -8594,6 +8856,7 @@ public class MainActivity extends AppCompatActivity {
             if (tw != null) return tw;
         }
         FrameLayout frame = new FrameLayout(this);
+        frame.setTag("theme_preview_frame");
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(themeCardBg());
         bg.setCornerRadius(dp(10));
@@ -8613,6 +8876,7 @@ public class MainActivity extends AppCompatActivity {
         placeholder.setText(a.name + "\n" + getString(a.logged ? R.string.status_logged : R.string.status_not_logged));
         placeholder.setTextColor(themeTextMuted());
         placeholder.setBackgroundColor(themeCardBg());
+        placeholder.setTag("theme_placeholder");
         placeholder.setTextSize(13f);
         placeholder.setTypeface(null, Typeface.BOLD);
         placeholder.setGravity(Gravity.CENTER);
@@ -8650,6 +8914,14 @@ public class MainActivity extends AppCompatActivity {
         if (bmp != null && !bmp.isRecycled()) {
             Long gen = previewCacheGen.get(accountId);
             if (gen != null && gen == previewThemeGen) return bmp;
+            // gecko46: 切主题后保留旧世代帧作临时占位，等该账号新帧
+            // 抓到后原地替换；只对仍存活 session 保留，休眠/离线账号
+            // 继续丢弃旧图，避免长期显示过期截图。
+            if (geckoEngine != null && geckoEngine.hasSession(accountId)) {
+                DiagLog.log("[preview]", "stale-fallback acct=" + accountId
+                        + " frameGen=" + gen + " themeGen=" + previewThemeGen);
+                return bmp;
+            }
             // 旧世代帧：丢弃不显示（占位 themed 顶上）
             previewCache.remove(accountId);
             previewCacheGen.remove(accountId);
@@ -8776,7 +9048,8 @@ public class MainActivity extends AppCompatActivity {
                 long sig = previewFrameSignature(scaled);
                 Long prevSig = previewFrameSig.get(acct);
                 boolean frameChanged = prevSig == null || prevSig != sig
-                        || previewCache.get(acct) == null;
+                        || previewCache.get(acct) == null
+                        || !Long.valueOf(frameGen).equals(previewCacheGen.get(acct));
                 previewFrameSig.put(acct, sig);
                 DiagLog.log("[realtime]", "hash acct=" + acct + " seq=" + seq
                         + " changed=" + frameChanged
@@ -9003,6 +9276,16 @@ public class MainActivity extends AppCompatActivity {
         sub.setMaxLines(1);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         info.addView(sub);
+
+        // gecko42: 每窗口网络自动监控状态（被动监听 ws/fetch，不额外发请求）
+        TextView netBadge = new TextView(this);
+        netBadge.setTextSize(10.5f);
+        netBadge.setPadding(0, dp(2), 0, 0);
+        netBadge.setMaxLines(1);
+        netBadge.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        accountNetViews.put(a.id, netBadge);
+        applyAccountNetBadge(netBadge, WindowNetMonitor.statusOf(a.id));
+        info.addView(netBadge);
 
         topRow.addView(info);
         topRow.addView(makeIconBtn(tc, R.drawable.ic_more, colorIcon, R.drawable.bg_rail_btn,
@@ -9587,6 +9870,41 @@ public class MainActivity extends AppCompatActivity {
         // 点击休眠行本身不自动激活，避免误触，仅提示点击「登录」按钮
         row.setOnClickListener(v -> toast(getString(R.string.toast_hibernate_tap_hint, a.name)));
         return row;
+    }
+
+    private void applyAccountNetBadge(TextView tv, int status) {
+        if (tv == null) return;
+        // gecko46: 所有状态都占一行，UNKNOWN 不再隐藏，避免同一列表里
+        // 有的账号显示“网络正常”、有的整行空白，看起来像 UI 漏刷。
+        tv.setVisibility(View.VISIBLE);
+        int color;
+        int res;
+        if (status == WindowNetMonitor.OK) {
+            res = R.string.status_net_ok;
+            color = themeColor(0xFF28B44D, 0xFF34C759);
+        } else if (status == WindowNetMonitor.RECONNECTING) {
+            res = R.string.status_net_reconnecting;
+            color = themeColor(0xFFD97706, 0xFFF59E0B);
+        } else if (status == WindowNetMonitor.STUCK) {
+            res = R.string.status_net_stuck;
+            color = themeColor(0xFFEA580C, 0xFFFF9500);
+        } else if (status == WindowNetMonitor.OFFLINE) {
+            res = R.string.status_net_offline;
+            color = themeColor(0xFFDC2626, 0xFFFF453A);
+        } else {
+            res = R.string.status_net_checking;
+            color = themeTextDim();
+        }
+        SpannableString ss = new SpannableString(getString(res));
+        ss.setSpan(new ForegroundColorSpan(color), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        tv.setText(ss);
+        tv.setTextColor(themeTextMuted());
+    }
+
+    private void updateAccountNetBadge(long accountId, int status) {
+        TextView tv = accountNetViews.get(accountId);
+        if (tv == null) return;
+        applyAccountNetBadge(tv, status);
     }
 
     private void showAccountRowMenu(View anchor, Account a) {
@@ -14118,7 +14436,8 @@ public class MainActivity extends AppCompatActivity {
         return curId > 0L ? mergedPools.findPoolForAccount(curId) : null;
     }
 
-    private Set<Long> renderMergedPoolsInSidebar(Context tc, String q, int[] shownRef) {
+    private Set<Long> renderMergedPoolsInSidebar(Context tc, String q, int[] shownRef,
+                                                 boolean addRail) {
         Set<Long> pooledIds = new HashSet<>();
         if (mergedPools == null || store == null) return pooledIds;
 
@@ -14156,7 +14475,7 @@ public class MainActivity extends AppCompatActivity {
             if (!matchesPool) continue;
 
             shownRef[0]++;
-            railAvatars.addView(makeRailPoolTile(tc, pool, members));
+            if (addRail) railAvatars.addView(makeRailPoolTile(tc, pool, members));
             accountList.addView(makeDrawerPoolCard(tc, pool, members, !q.isEmpty()));
         }
         return pooledIds;
@@ -14220,6 +14539,7 @@ public class MainActivity extends AppCompatActivity {
         card.setPadding(dp(6), dp(6), dp(6), dp(6));
         card.setBackground(ContextCompat.getDrawable(tc,
                 isActive ? R.drawable.bg_row_active : R.drawable.bg_row));
+        card.setTag(isActive ? "theme_pool_card_active" : "theme_pool_card");
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.topMargin = dp(3);
@@ -14230,6 +14550,7 @@ public class MainActivity extends AppCompatActivity {
         TextView status = new TextView(tc);
         status.setText(pool.name + " \u00D7" + members.size() + " · " + activeMember.name);
         status.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
+        status.setTag("theme_text_primary");
         status.setTextSize(11f);
         status.setMaxLines(1);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);

@@ -12,6 +12,11 @@
     <string name="drawer_footnote">Each account uses a fully isolated storage environment. Sessions persist independently with no shared data.</string>
     <string name="drawer_footnote_short">Isolated storage per account</string>
     <string name="status_logged">Signed in</string>
+    <string name="status_net_ok">● Network OK</string>
+    <string name="status_net_checking">● Checking network</string>
+    <string name="status_net_reconnecting">● Reconnecting</string>
+    <string name="status_net_offline">● Network down</string>
+    <string name="status_net_stuck">● Send stuck</string>
     <string name="status_not_logged">Not signed in</string>
     <string name="empty_title">No Muse accounts yet</string>
     <string name="empty_sub">Each account runs in a completely isolated private environment</string>
@@ -29,7 +34,7 @@
     <string name="download_title_waiting">Waiting for file · %ds</string>
     <string name="download_title_intent_timeout">Download timed out: no file received</string>
     <string name="download_title_active_bytes">Downloading · %s</string>
-    <string name="download_title_active_percent">Downloading · %1$d%% · %2$s / %3$s</string>
+    <string name="download_title_active_percent">Downloading · %2$s / %3$s · %1$d%%</string>
     <string name="download_title_active_ratio">Downloading · %1$s / %2$s</string>
     <string name="download_title_saved_gallery">Saved to Gallery</string>
     <string name="download_title_saved_file">Download complete</string>
