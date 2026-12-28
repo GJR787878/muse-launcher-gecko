@@ -43,10 +43,9 @@
       for (var i = 0; i < cands.length && !hit; i++) {
         if (ids.indexOf(cands[i]) >= 0) hit = cands[i];
       }
-      // 枚举不到（账号 session 未激活）时仍按首选候选直查，Gecko 可能
-      // 接受未枚举的 container storeId。
-      cb(hit || cands[0], ids);
-    }, function () { cb(cands[0], []); });
+      // gecko39: 只用枚举到的真实 storeId，自造 id 会 Invalid store id。
+      cb(hit, ids);
+    }, function () { cb(null, []); });
   }
   function handleCookies(msg) {
     resolveStore(msg, function (storeId, storeIds) {
@@ -57,7 +56,9 @@
         // 全候选 store 扫描：枚举到的 store + 候选 store 逐个查，
         // 命中 hatch_sess 或 cookie 最多的 store 胜出；每步打日志，
         // 真机能看到枚举实测值与每 store 的 cookie 名。
-        var cands = storeCandidates(msg);
+        var cands = storeCandidates(msg).filter(function (id) {
+          return storeIds.indexOf(id) >= 0;
+        });
         storeIds.forEach(function (id) {
           if (cands.indexOf(id) < 0 && msg.contextId &&
               id.indexOf(msg.contextId) >= 0) cands.push(id);
@@ -124,7 +125,7 @@
               storeTries.indexOf(id) < 0) storeTries.push(id);
         });
         storeCandidates(msg).forEach(function (id) {
-          if (storeTries.indexOf(id) < 0) storeTries.push(id);
+          if (storeIds.indexOf(id) >= 0 && storeTries.indexOf(id) < 0) storeTries.push(id);
         });
         storeTries.push(null);
         var attempts = 0, lastErr = "", finished = false;
