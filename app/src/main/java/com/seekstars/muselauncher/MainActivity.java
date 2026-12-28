@@ -5307,6 +5307,19 @@ public class MainActivity extends AppCompatActivity {
         volatile long totalBytes;
         volatile long lastProgressUiAt;
         MediaDownloadHelper.PendingMedia pending;
+        // begin/chunk/end 时序缓冲（gecko31 chunk-without-pending
+        // 竞态）：小文件 begin/chunk/end 紧连到达，onEnd 旧实现
+        // 同步 remove session，begin 的 executor 任务随后见 map
+        // 无此 token 直接退出、pending 永不开，chunk 任务判
+        // chunk-without-pending 终态。现以 session 自身状态机
+        // 为准：chunk 先于 pending 就绪先缓冲，end 先于 begin
+        // 先记 endSeen，begin 开 pending 后排空缓冲、见 endSeen
+        // 再 commit。全部以 session 为锁。
+        final java.util.List<String> earlyChunks = new ArrayList<>();
+        boolean beginSeen;
+        boolean pendingReady;
+        boolean endSeen;
+        boolean beginFailed;
 
         WebDownloadSession(String token, long accountId, String url, String userAgent, String referer,
                            String contentDisposition, String mimeType,
@@ -5459,7 +5472,7 @@ public class MainActivity extends AppCompatActivity {
                 long waitedMs = now - session.startedAtMs;
                 DiagLog.log("[download]", "stage=intent-waiting acct=" + session.accountId
                         + " waitedMs=" + waitedMs + " file=" + session.displayName);
-                if (waitedMs >= 30000L) {
+                if (waitedMs >= 60000L) {
                     DiagLog.log("[download]", "stage=intent-timeout acct=" + session.accountId
                             + " waitedMs=" + waitedMs
                             + " reason=no-route-hit file=" + session.displayName);
@@ -5783,7 +5796,8 @@ public class MainActivity extends AppCompatActivity {
 
         /** 强意图点击（下载/保存/导出）立即弹「准备下载 0%」横幅：
          *  占位 session phase=intent-waiting，任一路命中被 supersede，
-         *  15s 显示等待秒数，30s 无命中横幅报超时原因。 */
+         *  15s 显示等待秒数，60s 无命中横幅报超时原因（大文件
+         *  经 WS 传输慢，等待窗与 download.js 强意图窗一致）。 */
         @JavascriptInterface
         public void onIntentStart(String intentId, String filename) {
             if (intentId == null || intentId.isEmpty()
@@ -5922,15 +5936,87 @@ public class MainActivity extends AppCompatActivity {
             return session == null || session.cancelled;
         }
 
+        /** 写一块到 pending（调用方保证 pendingReady，executor 线程）。 */
+        private boolean writeChunkLocked(WebDownloadSession session, String base64Chunk) {
+            try {
+                byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                session.pending.write(bytes);
+                session.downloadedBytes += bytes.length;
+                session.lastActivityAtMs = SystemClock.uptimeMillis();
+                notifyDownloadProgressThrottled(session, false);
+                return true;
+            } catch (Exception e) {
+                Log.w("MuseDownload", "write chunk failed: " + e.getMessage());
+                synchronized (session) { session.beginFailed = true; }
+                failDownloadTerminal(session, "write-chunk-" + e.getMessage());
+                return false;
+            }
+        }
+
+        /** commit 收尾（executor 线程，pendingReady 后调用）。 */
+        private void commitSession(WebDownloadSession session) {
+            String token = session.token;
+            activeWebDownloads.remove(token, session);
+            if (session.cancelled) {
+                if (session.pending != null) {
+                    session.pending.abort();
+                    session.pending = null;
+                }
+                return;
+            }
+            if (session.pending == null) {
+                failDownloadTerminal(session, "end-without-pending");
+                return;
+            }
+            session.phase = "committing";
+            session.lastActivityAtMs = SystemClock.uptimeMillis();
+            try {
+                MediaDownloadHelper.SavedMedia saved = session.pending.commit();
+                session.pending = null;
+                DiagLog.log("[download]", "stage=saved acct=" + session.accountId
+                        + " scheme=" + downloadScheme(session.url)
+                        + " bytes=" + session.downloadedBytes
+                        + " verified=" + saved.verifiedBytes
+                        + " file=" + saved.destination.fileName
+                        + " path=" + saved.destination.relativePath
+                        + " customDir=" + saved.usedCustomDir
+                        + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs));
+                runOnUiThread(() -> showDownloadSavedBanner(saved));
+            } catch (Exception e) {
+                session.pending.abort();
+                session.pending = null;
+                Log.w("MuseDownload", "commit/verify failed: " + e.getMessage());
+                DiagLog.log("[download]", "stage=fail reason=commit url="
+                        + DiagLog.safeUrl(session.url)
+                        + " bytes=" + session.downloadedBytes
+                        + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs)
+                        + " error=" + DiagLog.sanitize(String.valueOf(e.getMessage())));
+                runOnUiThread(() -> {
+                    if (token.equals(bannerDownloadToken)) {
+                        bannerDownloadToken = null;
+                        hideDownloadBannerAnimated();
+                    }
+                    toast(getString(R.string.toast_download_failed));
+                });
+            }
+        }
+
         @JavascriptInterface
         public void onBegin(String token, String contentType, String contentDisposition, long length) {
             WebDownloadSession session = activeWebDownloads.get(token);
             if (session == null || session.cancelled) return;
+            synchronized (session) {
+                if (session.beginSeen) return;
+                session.beginSeen = true;
+            }
             session.phase = "receiving";
             session.lastActivityAtMs = SystemClock.uptimeMillis();
             session.totalBytes = Math.max(0L, length);
             downloadExecutor.execute(() -> {
-                if (session.cancelled || !activeWebDownloads.containsKey(token)) return;
+                // 不再以 map 是否含 token 判活：小文件 onEnd 可能
+                // 已先到（endSeen），session 仍须开 pending 排空
+                // 缓冲再 commit（gecko31 chunk-without-pending 根因）。
+                if (session.cancelled) return;
                 try {
                     String cd = (contentDisposition != null && !contentDisposition.isEmpty())
                             ? contentDisposition : session.contentDisposition;
@@ -5948,9 +6034,31 @@ public class MainActivity extends AppCompatActivity {
                             + " file=" + dest.fileName + " mime=" + dest.mimeType
                             + " length=" + length
                             + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs));
+                    java.util.List<String> drain;
+                    boolean endAlready;
+                    synchronized (session) {
+                        session.pendingReady = true;
+                        drain = new ArrayList<>(session.earlyChunks);
+                        session.earlyChunks.clear();
+                        endAlready = session.endSeen;
+                    }
+                    if (!drain.isEmpty()) {
+                        DiagLog.log("[download]", "stage=chunk-drain acct="
+                                + session.accountId + " buffered=" + drain.size()
+                                + " endSeen=" + endAlready);
+                    }
+                    for (String chunk : drain) {
+                        if (session.cancelled) return;
+                        if (!writeChunkLocked(session, chunk)) return;
+                    }
                     notifyDownloadProgressThrottled(session, true);
+                    if (endAlready) commitSession(session);
                 } catch (Exception e) {
                     Log.w("MuseDownload", "openPendingDownload failed: " + e.getMessage());
+                    synchronized (session) {
+                        session.beginFailed = true;
+                        session.earlyChunks.clear();
+                    }
                     failDownloadTerminal(session, "open-pending-" + e.getMessage());
                 }
             });
@@ -5960,76 +6068,56 @@ public class MainActivity extends AppCompatActivity {
         public void onChunk(String token, String base64Chunk) {
             WebDownloadSession session = activeWebDownloads.get(token);
             if (session == null || session.cancelled || base64Chunk == null) return;
-            downloadExecutor.execute(() -> {
-                if (session.cancelled) return;
-                if (session.pending == null) {
-                    // begin 的 openPending 与 chunk 同单线程队列本应有序；
-                    // pending 空说明 begin 失败/被 abort，chunk 无处落盘，
-                    // 必须终态而非静默丢弃后死等 onEnd。
-                    failDownloadTerminal(session, "chunk-without-pending");
+            boolean ready;
+            synchronized (session) {
+                if (session.beginFailed) return;
+                ready = session.pendingReady;
+                if (!ready) {
+                    // pending 未就绪（begin 未到/开盘中）：先缓冲，
+                    // begin 任务排空，不再 terminal-fail。上限防
+                    // begin 永不到时无限驻留（256 块约 60MB）。
+                    if (session.earlyChunks.size() >= 256) {
+                        DiagLog.log("[download]", "stage=chunk-buffer-overflow acct="
+                                + session.accountId);
+                        session.beginFailed = true;
+                        session.earlyChunks.clear();
+                        failDownloadTerminal(session, "chunk-buffer-overflow");
+                        return;
+                    }
+                    session.earlyChunks.add(base64Chunk);
+                    session.lastActivityAtMs = SystemClock.uptimeMillis();
+                    if (session.earlyChunks.size() == 1) {
+                        DiagLog.log("[download]", "stage=chunk-buffered acct="
+                                + session.accountId + " beginSeen=" + session.beginSeen);
+                    }
                     return;
                 }
-                try {
-                    byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
-                    session.pending.write(bytes);
-                    session.downloadedBytes += bytes.length;
-                    session.lastActivityAtMs = SystemClock.uptimeMillis();
-                    notifyDownloadProgressThrottled(session, false);
-                } catch (Exception e) {
-                    Log.w("MuseDownload", "write chunk failed: " + e.getMessage());
-                    failDownloadTerminal(session, "write-chunk-" + e.getMessage());
-                }
+            }
+            downloadExecutor.execute(() -> {
+                if (session.cancelled || session.pending == null) return;
+                writeChunkLocked(session, base64Chunk);
             });
         }
 
         @JavascriptInterface
         public void onEnd(String token) {
-            WebDownloadSession session = activeWebDownloads.remove(token);
+            WebDownloadSession session = activeWebDownloads.get(token);
             if (session == null || session.cancelled) return;
-            downloadExecutor.execute(() -> {
-                if (session.cancelled) {
-                    if (session.pending != null) {
-                        session.pending.abort();
-                        session.pending = null;
-                    }
-                    return;
-                }
-                if (session.pending == null) {
-                    failDownloadTerminal(session, "end-without-pending");
-                    return;
-                }
-                session.phase = "committing";
-                session.lastActivityAtMs = SystemClock.uptimeMillis();
-                try {
-                    MediaDownloadHelper.SavedMedia saved = session.pending.commit();
-                    session.pending = null;
-                    DiagLog.log("[download]", "stage=saved acct=" + session.accountId
-                            + " scheme=" + downloadScheme(session.url)
-                            + " bytes=" + session.downloadedBytes
-                            + " verified=" + saved.verifiedBytes
-                            + " file=" + saved.destination.fileName
-                            + " path=" + saved.destination.relativePath
-                            + " customDir=" + saved.usedCustomDir
-                            + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs));
-                    runOnUiThread(() -> showDownloadSavedBanner(saved));
-                } catch (Exception e) {
-                    session.pending.abort();
-                    session.pending = null;
-                    Log.w("MuseDownload", "commit/verify failed: " + e.getMessage());
-                    DiagLog.log("[download]", "stage=fail reason=commit url="
-                            + DiagLog.safeUrl(session.url)
-                            + " bytes=" + session.downloadedBytes
-                            + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs)
-                            + " error=" + DiagLog.sanitize(String.valueOf(e.getMessage())));
-                    runOnUiThread(() -> {
-                        if (token.equals(bannerDownloadToken)) {
-                            bannerDownloadToken = null;
-                            hideDownloadBannerAnimated();
-                        }
-                        toast(getString(R.string.toast_download_failed));
-                    });
-                }
-            });
+            boolean ready;
+            synchronized (session) {
+                session.endSeen = true;
+                ready = session.pendingReady;
+            }
+            session.lastActivityAtMs = SystemClock.uptimeMillis();
+            if (!ready) {
+                // end 先于 pending 就绪：记 endSeen，begin 排空
+                // 缓冲后 commit；不 remove session、不终态。
+                DiagLog.log("[download]", "stage=end-early acct=" + session.accountId
+                        + " beginSeen=" + session.beginSeen
+                        + " buffered=" + session.earlyChunks.size());
+                return;
+            }
+            downloadExecutor.execute(() -> commitSession(session));
         }
 
         @JavascriptInterface
