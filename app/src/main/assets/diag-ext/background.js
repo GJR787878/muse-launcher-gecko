@@ -476,24 +476,54 @@
   try {
     browser.runtime.onMessage.addListener(function (msg, sender) {
       if (!msg || (msg.type !== "download-intent-window" &&
-                   msg.type !== "download-intent-claim")) return;
+                   msg.type !== "download-intent-claim" &&
+                   msg.type !== "download-diag-count")) return;
       var tabId = sender && sender.tab && typeof sender.tab.id === "number"
         ? sender.tab.id : -1;
       if (tabId < 0) return;
       if (msg.type === "download-intent-window") {
         var prev = dlIntents[tabId];
         if (prev && prev.pendingTimer) clearTimeout(prev.pendingTimer);
+        if (prev && prev.summaryTimer) clearTimeout(prev.summaryTimer);
         dlIntents[tabId] = {
           id: String(msg.intentId || ""), at: Date.now(),
           windowMs: msg.windowMs || 15000, reqLogged: 0,
           strong: !!msg.strong,
           frameId: sender && typeof sender.frameId === "number" ? sender.frameId : 0,
-          claimedBy: "", pendingTimer: null, pending: null
+          claimedBy: "", pendingTimer: null, pending: null,
+          // gecko34-diag 窗内统计，窗末汇总一行
+          stats: { req: 0, types: {}, reqErrors: 0, fullLogged: 0,
+            blob: 0, anchor: 0, open: 0, share: 0, picker: 0, pageError: 0 },
+          summaryTimer: null
         };
+        (function (rec, tid) {
+          rec.summaryTimer = setTimeout(function () {
+            rec.summaryTimer = null;
+            var st = rec.stats;
+            var typeStr = Object.keys(st.types).map(function (k) {
+              return k + ":" + st.types[k];
+            }).join(",");
+            diag("download", "[download] stage=intent-summary tab=" + tid +
+              " intent=" + rec.id + " strong=" + rec.strong +
+              " windowMs=" + rec.windowMs +
+              " req=" + st.req + " types=[" + typeStr + "]" +
+              " reqErrors=" + st.reqErrors +
+              " blob=" + st.blob + " anchor=" + st.anchor +
+              " open=" + st.open + " share=" + st.share +
+              " picker=" + st.picker + " pageErrors=" + st.pageError +
+              " claimedBy=" + (rec.claimedBy || "none"));
+          }, rec.windowMs + 500);
+        })(dlIntents[tabId], tabId);
         diag("download", "[download] stage=intent-window tab=" + tabId +
           " frame=" + dlIntents[tabId].frameId +
           " id=" + dlIntents[tabId].id + " strong=" + dlIntents[tabId].strong +
           " windowMs=" + (msg.windowMs || 15000));
+      } else if (msg.type === "download-diag-count") {
+        var recD = dlIntents[tabId];
+        if (recD && recD.id === String(msg.intentId || "") &&
+            recD.stats && typeof recD.stats[msg.kind] === "number") {
+          recD.stats[msg.kind]++;
+        }
       } else {
         var rec = dlIntents[tabId];
         if (rec && rec.id === String(msg.intentId || "") && !rec.claimedBy) {
@@ -601,6 +631,60 @@
     }, { urls: ["<all_urls>"] }, ["responseHeaders"]);
   } catch (e) {
     diag("download", "[download] stage=fail reason=fetch-attachment-listener " + e.message);
+  }
+
+  // gecko34-diag: 意图窗内全量请求记录（只加日志不改行为）。
+  // 旧 intent-request 只记 2xx xmlhttprequest 响应头，导航/
+  // websocket/失败请求/请求发起全是盲区。这里 onBeforeRequest+
+  // onHeadersReceived+onErrorOccurred 全 type 记录，只记
+  // host+path 不记 query，限 300 条/窗。
+  function dlIntentFor(details) {
+    var rec = details && details.tabId >= 0 ? dlIntents[details.tabId] : null;
+    if (!rec) return null;
+    var age = Date.now() - rec.at;
+    return age <= rec.windowMs ? { rec: rec, ageMs: age } : null;
+  }
+  function dlFullLog(phase, details, extra) {
+    try {
+      var hit = dlIntentFor(details);
+      if (!hit) return;
+      var rec = hit.rec;
+      if (phase === "before") {
+        rec.stats.req++;
+        rec.stats.types[details.type] = (rec.stats.types[details.type] || 0) + 1;
+      }
+      if (phase === "error") rec.stats.reqErrors++;
+      if (++rec.stats.fullLogged > 300) return;
+      diag("download", "[download] stage=intent-req-full phase=" + phase +
+        " method=" + (details.method || "-") +
+        " type=" + details.type +
+        " frameId=" + details.frameId +
+        " intentAgeMs=" + hit.ageMs + extra +
+        " url=" + safeUrl(details.url));
+    } catch (e) {}
+  }
+  try {
+    browser.webRequest.onBeforeRequest.addListener(function (details) {
+      dlFullLog("before", details, "");
+    }, { urls: ["<all_urls>"] });
+    browser.webRequest.onHeadersReceived.addListener(function (details) {
+      var ct = "", cl = -1, cd = "";
+      (details.responseHeaders || []).forEach(function (h) {
+        var n = String(h.name || "").toLowerCase();
+        if (n === "content-type") ct = h.value || "";
+        else if (n === "content-length") cl = parseInt(h.value || "-1", 10);
+        else if (n === "content-disposition") cd = h.value || "";
+      });
+      dlFullLog("headers", details,
+        " status=" + details.statusCode + " mime=" + (ct || "-") +
+        " length=" + cl + " cd=" + (cd ? "yes" : "no"));
+    }, { urls: ["<all_urls>"] }, ["responseHeaders"]);
+    browser.webRequest.onErrorOccurred.addListener(function (details) {
+      dlFullLog("error", details,
+        " error=" + String(details.error || "-").slice(0, 80));
+    }, { urls: ["<all_urls>"] });
+  } catch (e) {
+    diag("download", "[download] stage=fail reason=intent-req-full-listener " + e.message);
   }
 
   // gecko22: 全账号实时小窗只走 tabs.captureTab。content 请求自己所在
