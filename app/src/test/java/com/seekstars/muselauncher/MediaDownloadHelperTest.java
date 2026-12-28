@@ -28,6 +28,18 @@ public class MediaDownloadHelperTest {
     }
 
     @Test
+    public void plainFilenameAndAbsolutePath_resolveBasename() {
+        // Gecko downloads.onCreated / a[download] 传裸文件名或绝对路径
+        MediaDownloadHelper.Destination d1 = MediaDownloadHelper.resolveDestination(
+                "blob:https://muse.ai/abc", "报告.pdf", "application/pdf", "Muse_test");
+        assertEquals("报告.pdf", d1.fileName);
+        MediaDownloadHelper.Destination d2 = MediaDownloadHelper.resolveDestination(
+                "https://muse.ai/dl", "/storage/emulated/0/Download/poster.png",
+                "image/png", "Muse_test");
+        assertEquals("poster.png", d2.fileName);
+    }
+
+    @Test
     public void videoDownload_routesToMoviesMuse() {
         MediaDownloadHelper.Destination d = MediaDownloadHelper.resolveDestination(
                 "https://cdn.example.com/media/clip.mp4?token=abc",
