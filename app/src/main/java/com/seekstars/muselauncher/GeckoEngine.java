@@ -1302,7 +1302,10 @@ public final class GeckoEngine {
             }
             case "download-created": {
                 String dlUrl = msg.optString("url");
-                DiagLog.log("[download]", "stage=trigger via=downloads-onCreated acct="
+                String dlVia = msg.optString("via");
+                DiagLog.log("[download]", "stage=trigger via="
+                        + (dlVia.isEmpty() ? "downloads-onCreated" : DiagLog.sanitize(dlVia))
+                        + " acct="
                         + accountId + " scheme=" + schemeOf(dlUrl)
                         + " mime=" + msg.optString("mime")
                         + " fileSize=" + msg.optLong("fileSize", -1L)
