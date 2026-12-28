@@ -3475,6 +3475,10 @@ public class MainActivity extends AppCompatActivity {
                         case "onFetchFailed":
                             bridge.onFetchFailed(args.optString(0), args.optString(1));
                             break;
+                        case "onInterceptStart":
+                            bridge.onInterceptStart(args.optString(0), args.optString(1),
+                                    args.optString(2));
+                            break;
                         case "onInterceptBegin":
                             bridge.onInterceptBegin(args.optString(0), args.optString(1),
                                     args.optString(2), args.optString(3),
@@ -5431,7 +5435,8 @@ public class MainActivity extends AppCompatActivity {
      *  toast 失败），进度卡绝不永久挂着。每 15s 检查并打进度日志。 */
     private void scheduleDownloadWatchdog(WebDownloadSession session) {
         mainHandler.postDelayed(() -> {
-            if (session.cancelled || !activeWebDownloads.containsKey(session.token)) return;
+            if (session.cancelled
+                    || activeWebDownloads.get(session.token) != session) return;
             long now = SystemClock.uptimeMillis();
             long idleMs = now - session.lastActivityAtMs;
             DiagLog.log("[download]", "stage=progress acct=" + session.accountId
@@ -5651,13 +5656,35 @@ public class MainActivity extends AppCompatActivity {
             this.bridgeAccountId = accountId;
         }
 
+        /** 点击命中即弹横幅（不等首 chunk）：占位 session + 0% 横幅，
+         *  onInterceptBegin 到达时复用同一 session。 */
+        @JavascriptInterface
+        public void onInterceptStart(String token, String url, String filename) {
+            if (token == null || url == null || activeWebDownloads.containsKey(token)) return;
+            long accountId = bridgeAccountId >= 0 ? bridgeAccountId
+                    : (store != null ? store.getCurrentId() : -1L);
+            MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
+                    url, filename, null, null);
+            WebDownloadSession session = new WebDownloadSession(
+                    token, accountId, url, null, START_URL, filename, null,
+                    null, "", store != null ? store.getDownloadTreeUri() : "",
+                    preview.fileName);
+            session.phase = "intercept-start";
+            activeWebDownloads.put(token, session);
+            DiagLog.log("[download]", "stage=intercept-start acct=" + accountId
+                    + " scheme=" + downloadScheme(url) + " file=" + preview.fileName
+                    + " url=" + DiagLog.safeUrl(url));
+            runOnUiThread(() -> showDownloadProgressBanner(token, preview.fileName, 0L, 0L));
+            scheduleDownloadWatchdog(session);
+        }
+
         /** download.js 点击拦截：native 尚无 session，先建 session
          *  再走 onBegin 落盘；banner/看门狗同步挂上。 */
         @JavascriptInterface
         public void onInterceptBegin(String token, String url, String filename,
                                      String contentType, String contentDisposition,
                                      long length) {
-            if (token == null || url == null || activeWebDownloads.containsKey(token)) return;
+            if (token == null || url == null) return;
             long accountId = bridgeAccountId >= 0 ? bridgeAccountId
                     : (store != null ? store.getCurrentId() : -1L);
             String cd = (contentDisposition != null && !contentDisposition.isEmpty())
@@ -5679,6 +5706,7 @@ public class MainActivity extends AppCompatActivity {
                     accountCookies, accountProxy,
                     store != null ? store.getDownloadTreeUri() : "", preview.fileName);
             session.phase = "intercept-begin";
+            // onInterceptStart 占位 session 直接替换（横幅 token 不变）
             activeWebDownloads.put(token, session);
             DiagLog.log("[download]", "stage=intercept-begin acct=" + accountId
                     + " scheme=" + downloadScheme(url) + " file=" + preview.fileName
@@ -6021,7 +6049,9 @@ public class MainActivity extends AppCompatActivity {
         }
         String title;
         if (totalBytes > 0) {
-            title = getString(R.string.download_title_active_ratio,
+            int pctTitle = MediaDownloadHelper.computeProgressPercent(downloadedBytes, totalBytes);
+            title = getString(R.string.download_title_active_percent,
+                    Math.max(0, pctTitle),
                     MediaDownloadHelper.formatBytes(downloadedBytes),
                     MediaDownloadHelper.formatBytes(totalBytes));
         } else if (downloadedBytes > 0) {
@@ -6053,6 +6083,13 @@ public class MainActivity extends AppCompatActivity {
             } else {
                 btnOpenDownload.setVisibility(View.GONE);
             }
+        }
+        int pctLog = MediaDownloadHelper.computeProgressPercent(downloadedBytes, totalBytes);
+        if (pctLog != lastBannerLogPercent) {
+            lastBannerLogPercent = pctLog;
+            DiagLog.log("[download]", "stage=banner percent=" + pctLog
+                    + " bytes=" + downloadedBytes + "/" + totalBytes
+                    + " file=" + fileName);
         }
         revealDownloadBannerAnimated();
     }
@@ -6101,8 +6138,16 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private int lastBannerLogPercent = -1;
+
     private void revealDownloadBannerAnimated() {
         if (downloadBanner == null) return;
+        // 真窗口/全屏下也压在最上层
+        downloadBanner.bringToFront();
+        downloadBanner.setElevation(dp(24));
+        if (downloadBanner.getParent() instanceof View) {
+            ((View) downloadBanner.getParent()).requestLayout();
+        }
         downloadBanner.animate().cancel();
         if (downloadBanner.getVisibility() != View.VISIBLE) {
             downloadBanner.setAlpha(0f);
