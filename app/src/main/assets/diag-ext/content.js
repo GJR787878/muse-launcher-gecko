@@ -702,6 +702,10 @@
             url: safeUrl(location.href) });
         }
         send({ type: "download-ack", url: safeUrl(location.href) });
+      } else if (msg.type === "download-ack-chunk") {
+        if (window.__museDownloadAck) {
+          window.__museDownloadAck(String(msg.token || ""), Number(msg.bytes || 0));
+        }
       } else if (msg.type === "download-cancel") {
         if (window.__museCancelDownload) window.__museCancelDownload(String(msg.token || ""));
         window.postMessage({ __muse: NONCE, type: "eval", id: -1,
