@@ -108,6 +108,12 @@ public final class GeckoEngine {
         void onDownload(long accountId, String url, @Nullable String filename,
                         @Nullable String mime, @Nullable String referrer);
 
+        /** 官方路径：onExternalResponse 的 WebResponse.body 单请求流
+         *  直接落盘（GeckoView v82 起设计目的即消除二次请求）。 */
+        void onExternalDownload(long accountId, String url, @Nullable String filename,
+                                @Nullable String mime, long length,
+                                @Nullable java.io.InputStream body);
+
         /** session 内容进程崩溃/被杀，宿主决定是否重建。 */
         void onSessionCrash(long accountId);
     }
@@ -1530,24 +1536,33 @@ public final class GeckoEngine {
                 @Override
                 public void onExternalResponse(@NonNull GeckoSession s,
                                                @NonNull WebResponse response) {
-                    // 下载等外部响应：uri/headers 交宿主走 MediaDownloadHelper 落盘校验。
-                    // body 流不直接消费（宿主按 URL 原生重下，保产物检测与代理/cookie 一致），
-                    // 避免流式写与重下双路不一致；blob/data 仍走页面 fetch 桥。
+                    // 官方推荐路径（GeckoView ContentDelegate 文档/changelog
+                    // v82）：onExternalResponse 在 Gecko 无法处理响应
+                    // （如下载）时触发，WebResponse.body 即该次请求的
+                    // 响应流，直接消费落盘，避免二次请求（重下会丢
+                    // 一次性 URL/cookie/POST 语义）。旧版关流重下违背
+                    // 此设计，115MB 文件经 WS/一次性链接时必然失败。
                     String uri = response.uri;
                     Map<String, String> headers = response.headers;
                     String cd = headerCi(headers, "content-disposition");
                     String mime = headerCi(headers, "content-type");
+                    long length = -1L;
+                    try {
+                        String cl = headerCi(headers, "content-length");
+                        if (cl != null) length = Long.parseLong(cl.trim());
+                    } catch (Exception ignored) {
+                    }
                     DiagLog.log("[download]", "stage=trigger via=external-response acct="
                             + accountOf(s) + " scheme=" + schemeOf(uri)
                             + " mime=" + mime + " cd=" + (cd != null && !cd.isEmpty())
+                            + " length=" + length + " hasBody=" + (response.body != null)
                             + " url=" + DiagLog.safeUrl(uri));
-                    try {
-                        InputStream body = response.body;
-                        if (body != null) body.close();
-                    } catch (Exception ignored) {
-                    }
                     if (uri != null && !isDuplicateDownload(accountOf(s), uri)) {
-                        host.onDownload(accountOf(s), uri, cd, mime, urls.get(accountOf(s)));
+                        host.onExternalDownload(accountOf(s), uri, cd, mime,
+                                length, response.body);
+                    } else if (response.body != null) {
+                        try { response.body.close(); } catch (Exception ignored) {
+                        }
                     }
                 }
             };
