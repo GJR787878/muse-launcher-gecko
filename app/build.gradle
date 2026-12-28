@@ -35,7 +35,7 @@ android {
 
     signingConfigs {
         debug {
-            def localKey = file("../../muse-launcher-debug.keystore")
+            def localKey = file("../diag-debug.p12")
             if (localKey.exists()) {
                 storeFile localKey
                 storePassword "android"
