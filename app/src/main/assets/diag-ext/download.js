@@ -25,7 +25,7 @@
 // createObjectURL/anchor-click/window-open/trigger/begin/end/fail。
 (function () {
   'use strict';
-  var VERSION = '2.3-multi';
+  var VERSION = '2.4-diag';
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
   var CHUNK = 245760;
@@ -137,7 +137,67 @@
       }
     } catch (e) {}
   }
-  function openIntent(strong, text, filename, via) {
+  // gecko34-diag: 意图窗计数回 background 做窗末汇总（只记数不改行为）
+  function diagCount(kind) {
+    if (!intent) return;
+    notifyBackground({ type: 'download-diag-count', intentId: intent.id, kind: kind });
+  }
+  // gecko34-diag: DOM 快照差分。只记标签/属性名/host+path，不记正文。
+  function domSnapshot(btnEl) {
+    var snap = { a: {}, iframe: {}, form: {}, btnText: '', btnDisabled: null };
+    try {
+      document.querySelectorAll('a[download]').forEach(function (el) {
+        snap.a[safeUrl(el.href || '') + '|' + (el.getAttribute('download') || '')] = 1;
+      });
+      document.querySelectorAll('iframe').forEach(function (el) {
+        snap.iframe[safeUrl(el.src || 'about:blank')] = 1;
+      });
+      document.querySelectorAll('form').forEach(function (el) {
+        snap.form[safeUrl(el.action || '') + '|' + String(el.method || 'get')] = 1;
+      });
+      if (btnEl) {
+        snap.btnText = textSummary(btnEl.innerText || btnEl.textContent, 32);
+        snap.btnDisabled = !!(btnEl.disabled ||
+          (btnEl.getAttribute && btnEl.getAttribute('aria-disabled') === 'true'));
+      }
+    } catch (e) {}
+    return snap;
+  }
+  function domDiffKeys(before, after) {
+    return Object.keys(after).filter(function (k) { return !before[k]; });
+  }
+  function scheduleDomDiff(intentId, btnEl) {
+    var base = domSnapshot(btnEl);
+    dlog('stage=dom-diff atMs=0 intent=' + intentId +
+      ' aDownload=' + Object.keys(base.a).length +
+      ' iframe=' + Object.keys(base.iframe).length +
+      ' form=' + Object.keys(base.form).length +
+      ' btnDisabled=' + base.btnDisabled + ' btnText=[' + base.btnText + ']');
+    [1000, 3000, 10000].forEach(function (ms) {
+      setTimeout(function () {
+        try {
+          var now = domSnapshot(btnEl);
+          var na = domDiffKeys(base.a, now.a);
+          var ni = domDiffKeys(base.iframe, now.iframe);
+          var nf = domDiffKeys(base.form, now.form);
+          dlog('stage=dom-diff atMs=' + ms + ' intent=' + intentId +
+            ' newA=[' + na.slice(0, 5).join(';') + ']' +
+            ' newIframe=[' + ni.slice(0, 5).join(';') + ']' +
+            ' newForm=[' + nf.slice(0, 5).join(';') + ']' +
+            ' aDownload=' + Object.keys(now.a).length +
+            ' iframe=' + Object.keys(now.iframe).length +
+            ' form=' + Object.keys(now.form).length +
+            ' btnDisabled=' + now.btnDisabled +
+            ' btnTextChanged=' + (now.btnText !== base.btnText) +
+            ' btnText=[' + now.btnText + ']');
+        } catch (e) {
+          dlog('stage=dom-diff atMs=' + ms + ' intent=' + intentId +
+            ' error=' + String(e && e.message || e).slice(0, 80));
+        }
+      }, ms);
+    });
+  }
+  function openIntent(strong, text, filename, via, btnEl) {
     intent = {
       id: newToken('intent'), at: Date.now(), strong: !!strong,
       text: textSummary(text, 48), filename: filename || '',
@@ -152,6 +212,7 @@
       type: 'download-intent-window', intentId: intent.id,
       strong: intent.strong, at: intent.at, windowMs: intentWindowMs()
     });
+    if (intent.strong) scheduleDomDiff(intent.id, btnEl || null);
     // 强意图立即弹「准备下载 0%」横幅，不再无声无息等命中
     if (intent.strong) {
       var b = bridge();
@@ -472,7 +533,7 @@
       // 附件响应任一出现，都能与本窗匹配接管。
       if (btn || a || strong) {
         openIntent(strong, intentText, nameMatch ? nameMatch[0] : '',
-          btn ? 'button' : (a ? 'anchor' : 'text'));
+          btn ? 'button' : (a ? 'anchor' : 'text'), btn || a || null);
       }
     } catch (e) {
       dlog('stage=fail reason=click-handler ' + (e && e.message));
@@ -512,6 +573,7 @@
     while (blobOrder.length > 20) delete blobMap[blobOrder.shift()];
   }
   function onCreateObjectURL(url, blobObj, size, type) {
+    diagCount('blob');
     rememberBlob(url, blobObj, size, type);
     var inWindow = intentActive();
     var now = Date.now();
@@ -575,6 +637,7 @@
     }, BLOB_GRACE_MS);
   }
   function onAnchorClick(href, filename, connected) {
+    diagCount('anchor');
     // filename 入参：null=无 download 属性，''=有属性无值
     var reason = downloadReason(href, filename !== null);
     dlog('stage=anchor-click reason=' + (reason || 'none') +
@@ -623,6 +686,7 @@
     return true;
   }
   function onWindowOpen(url) {
+    diagCount('open');
     var reason = downloadReason(url, false);
     dlog('stage=window-open reason=' + (reason || 'none') +
       ' scheme=' + schemeOf(url) + ' url=' + safeUrl(url) +
@@ -671,6 +735,7 @@
     return Promise.resolve(value);
   }
   function onShowSaveFilePicker(options) {
+    diagCount('picker');
     var filename = '';
     var mime = '';
     try {
@@ -788,6 +853,7 @@
     return pagePromise(cloneForPage(handle));
   }
   function onNavigatorShare(orig, data) {
+    diagCount('share');
     var files = null;
     try { files = data && data.files; } catch (e) {}
     dlog('stage=navigator-share files=' + (files ? files.length : 0) +
@@ -882,6 +948,76 @@
           ' top=' + (window === window.top));
       }
     }
+    // gecko34-diag: 页面错误捕获（wrappedJSObject+exportFunction 绕 CSP，
+    // 与已生效 download hook 同法）。只记首行脱敏摘要，限 30 条/分钟。
+    if (hookState['page-error'] !== 'ok') {
+      try {
+        var errLogCount = 0, errLogWindow = 0;
+        var pageErr = function (kind, msg, src) {
+          var now = Date.now();
+          if (now - errLogWindow > 60000) { errLogWindow = now; errLogCount = 0; }
+          diagCount('pageError');
+          if (++errLogCount > 30) return;
+          dlog('stage=page-error kind=' + kind +
+            ' intentAgeMs=' + intentAgeMs() +
+            ' msg=[' + textSummary(String(msg || '').split('\n')[0], 160) + ']' +
+            (src ? ' src=' + safeUrl(src) : '') +
+            ' top=' + (window === window.top));
+        };
+        var onErr = exportFunction(function (ev) {
+          try {
+            var m = '';
+            try { m = ev && (ev.message || (ev.error && ev.error.message) || ''); } catch (e) {}
+            var src = '';
+            try { src = ev && ev.filename || ''; } catch (e) {}
+            if (!m && ev && ev.target && ev.target !== pw) {
+              m = 'resource-error ' + (ev.target.tagName || '?');
+              try { src = ev.target.src || ev.target.href || ''; } catch (e) {}
+            }
+            pageErr('window-error', m || 'unknown', src);
+          } catch (e) {}
+        }, pw);
+        pw.addEventListener('error', onErr, true);
+        var onRej = exportFunction(function (ev) {
+          try {
+            var r = ev && ev.reason;
+            pageErr('unhandledrejection',
+              (r && (r.message || r)) || 'unknown', '');
+          } catch (e) {}
+        }, pw);
+        pw.addEventListener('unhandledrejection', onRej);
+        hookState['page-error'] = 'ok';
+        dlog('stage=hook-install item=page-error ok=true verify=listener-added' +
+          ' top=' + (window === window.top));
+      } catch (e) {
+        hookState['page-error'] = 'fail';
+        dlog('stage=hook-install item=page-error ok=false reason=' +
+          String(e && e.message || e).slice(0, 120));
+      }
+    }
+    install('console.error',
+      function () { return pw.console && pw.console.error; },
+      function (orig) {
+        return function () {
+          try {
+            var first = arguments.length ? String(arguments[0]) : '';
+            var now = Date.now();
+            if (now - (hookState._ceWin || 0) > 60000) {
+              hookState._ceWin = now; hookState._ceCount = 0;
+            }
+            diagCount('pageError');
+            if (++hookState._ceCount <= 30) {
+              dlog('stage=page-error kind=console-error' +
+                ' intentAgeMs=' + intentAgeMs() +
+                ' msg=[' + textSummary(first.split('\n')[0], 160) + ']' +
+                ' top=' + (window === window.top));
+            }
+          } catch (e) {}
+          return orig.apply(pw.console, arguments);
+        };
+      },
+      function (fn) { pw.console.error = fn; },
+      function () { return pw.console.error; });
     install('URL.createObjectURL',
       function () { return pw.URL && pw.URL.createObjectURL; },
       function (orig) {
