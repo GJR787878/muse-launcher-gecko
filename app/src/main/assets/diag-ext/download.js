@@ -25,11 +25,12 @@
 // createObjectURL/anchor-click/window-open/trigger/begin/end/fail。
 (function () {
   'use strict';
-  var VERSION = '2.0-multi';
+  var VERSION = '2.1-multi';
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
   var CHUNK = 245760;
   var INTENT_WINDOW_MS = 15000;
+  var STRONG_INTENT_WINDOW_MS = 30000; // 大文件经 WS 传输可达数十秒
   // createObjectURL 强意图命中后等临时 a.click 补文件名的宽限；
   // a.click 通常同任务紧随其后，到了立即接管不等满宽限。宽限内
   // background 的 fetch-attachment 若已认领同一意图，blob 路让行
@@ -118,8 +119,11 @@
   var FILE_NAME_RE = /[^\s\/\\:*?"<>|]+\.(apk|zip|rar|7z|tar|gz|bz2|xz|pdf|docx?|xlsx?|pptx?|csv|txt|md|json|xml|mp3|mp4|mov|mkv|avi|wav|flac|png|jpe?g|gif|webp|svg|epub|mobi|dmg|exe|msi|deb|rpm|iso|bin)\b/i;
   var intent = null; // {id, at, strong, text, filename, claimedBy}
   function intentAgeMs() { return intent ? Date.now() - intent.at : -1; }
+  function intentWindowMs() {
+    return intent && intent.strong ? STRONG_INTENT_WINDOW_MS : INTENT_WINDOW_MS;
+  }
   function intentActive() {
-    return !!intent && intentAgeMs() <= INTENT_WINDOW_MS && !intent.claimedBy;
+    return !!intent && intentAgeMs() <= intentWindowMs() && !intent.claimedBy;
   }
   function notifyBackground(obj) {
     try {
@@ -137,14 +141,24 @@
       claimedBy: ''
     };
     dlog('stage=click-intent id=' + intent.id + ' strong=' + intent.strong +
-      ' via=' + via + ' windowMs=' + INTENT_WINDOW_MS +
+      ' via=' + via + ' windowMs=' + intentWindowMs() +
       ' text=[' + intent.text + ']' +
       (intent.filename ? ' file=' + intent.filename : '') +
       ' top=' + (window === window.top));
     notifyBackground({
       type: 'download-intent-window', intentId: intent.id,
-      strong: intent.strong, at: intent.at, windowMs: INTENT_WINDOW_MS
+      strong: intent.strong, at: intent.at, windowMs: intentWindowMs()
     });
+    // 强意图立即弹「准备下载 0%」横幅，不再无声无息等命中
+    if (intent.strong) {
+      var b = bridge();
+      if (b && typeof b.onIntentStart === 'function') {
+        try { b.onIntentStart(intent.id, intent.filename || intent.text || ''); }
+        catch (e) { dlog('stage=fail reason=intent-banner ' + (e && e.message)); }
+      } else {
+        dlog('stage=fail reason=intent-banner-bridge-missing');
+      }
+    }
     return intent;
   }
   // 本模块任一路接管时认领意图并通知 background 抑制其余路
@@ -499,7 +513,7 @@
     var inWindow = intentActive();
     var now = Date.now();
     if (now - createLogWindow > 60000) { createLogWindow = now; createLogCount = 0; }
-    if (inWindow || ++createLogCount <= 20) {
+    if (inWindow || size > 1048576 || ++createLogCount <= 20) {
       dlog('stage=createObjectURL size=' + size + ' type=' + (type || '-') +
         ' intent=' + (intent ? intent.id : 'none') +
         ' intentAgeMs=' + intentAgeMs() +
@@ -555,7 +569,7 @@
       runBlobDownload(p.url, p.blob, name || p.filename, 'anchor-click-blob');
       return true;
     }
-    if (intent && intent.claimedBy && intentAgeMs() <= INTENT_WINDOW_MS) {
+    if (intent && intent.claimedBy && intentAgeMs() <= intentWindowMs()) {
       dlog('stage=dedup-suppressed via=anchor-click reason=claimed-by-' +
         intent.claimedBy + ' url=' + safeUrl(href));
       return true; // 已有路在下载，吞掉临时 a 避免 Gecko 再触发一份
@@ -577,7 +591,7 @@
       ' intentAgeMs=' + intentAgeMs() +
       ' top=' + (window === window.top));
     if (!reason) return false;
-    if (intent && intent.claimedBy && intentAgeMs() <= INTENT_WINDOW_MS) {
+    if (intent && intent.claimedBy && intentAgeMs() <= intentWindowMs()) {
       dlog('stage=dedup-suppressed via=window-open reason=claimed-by-' +
         intent.claimedBy + ' url=' + safeUrl(url));
       return true;
@@ -592,6 +606,177 @@
         'window-open-' + reason, 'intercept');
     }
     return true;
+  }
+
+  // ---- 页面保存接口（Firefox 不支持 showSaveFilePicker）----
+  // MDN/Mozilla 立场：File System Access picker 仅 Chromium，
+  // Firefox 不实现 showSaveFilePicker/showOpenFilePicker。站点若
+  // feature-detect 后走此路，在 Gecko 里本应回退 a[download]；
+  // 但若站点无条件调用或检测到我们注入前不存在而静默放弃，
+  // 点击就无后续。注入假实现把 write 流分块回传 native 落盘，
+  // 既兜底又可观测。navigator.share 文件分享同理拦截。
+  function cloneForPage(obj) {
+    try {
+      if (typeof cloneInto === 'function') {
+        return cloneInto(obj, window.wrappedJSObject, { cloneFunctions: true });
+      }
+    } catch (e) {
+      dlog('stage=fail reason=cloneInto ' + (e && e.message));
+    }
+    return obj;
+  }
+  function pagePromise(value) {
+    try {
+      var pw = window.wrappedJSObject;
+      if (pw && pw.Promise) return pw.Promise.resolve(value);
+    } catch (e) {}
+    return Promise.resolve(value);
+  }
+  function onShowSaveFilePicker(options) {
+    var filename = '';
+    var mime = '';
+    try {
+      filename = String(options && options.suggestedName || '');
+      var types = options && options.types;
+      if (types && types[0] && types[0].accept) {
+        mime = Object.keys(types[0].accept)[0] || '';
+      }
+    } catch (e) {}
+    if (!filename) filename = (intent && intent.filename) || 'download';
+    dlog('stage=showSaveFilePicker file=' + filename + ' mime=' + (mime || '-') +
+      ' intentAgeMs=' + intentAgeMs() + ' top=' + (window === window.top));
+    claimIntent('showSaveFilePicker');
+    var token = newToken('savepicker');
+    var url = 'savepicker:///' + filename;
+    var b = bridge();
+    var began = false, closed = false, total = 0, writes = 0;
+    function ensureBegin() {
+      if (began || !b) return;
+      began = true;
+      try { b.onInterceptStart(token, url, filename); } catch (e) {}
+      try { b.onInterceptBegin(token, url, filename, mime || '', '', 0); } catch (e) {}
+      dlog('stage=begin via=showSaveFilePicker file=' + filename);
+    }
+    function emitData(data) {
+      // 流式分块：Blob 走 stream/arrayBuffer 分片，不整文件驻留
+      if (data == null) return Promise.resolve();
+      if (typeof data === 'string') {
+        var u8s = new TextEncoder().encode(data);
+        ensureBegin(); total += u8s.length;
+        if (b) emitSlice(b, token, u8s);
+        return Promise.resolve();
+      }
+      if (typeof Blob !== 'undefined' && data instanceof Blob) {
+        return data.arrayBuffer().then(function (buf) {
+          var u8 = new Uint8Array(buf);
+          ensureBegin(); total += u8.length;
+          if (b) emitSlice(b, token, u8);
+        });
+      }
+      var u8 = null;
+      if (data instanceof ArrayBuffer) u8 = new Uint8Array(data);
+      else if (ArrayBuffer.isView && ArrayBuffer.isView(data)) {
+        u8 = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      }
+      if (u8) {
+        // 复制到隔离世界，避免页面后续改写同一 buffer
+        var copy = new Uint8Array(u8);
+        ensureBegin(); total += copy.length;
+        if (b) emitSlice(b, token, copy);
+        return Promise.resolve();
+      }
+      dlog('stage=fail via=showSaveFilePicker reason=unknown-write-type ' +
+        Object.prototype.toString.call(data));
+      return Promise.resolve();
+    }
+    var writable = {
+      write: function (data) {
+        writes++;
+        var payload = data;
+        try {
+          if (data && typeof data === 'object' && data.type) {
+            if (data.type === 'seek' || data.type === 'truncate') {
+              dlog('stage=savepicker-' + data.type + ' note=append-only-ignored' +
+                ' size=' + (data.size || data.position || 0));
+              return pagePromise(undefined);
+            }
+            if (data.type === 'write') payload = data.data;
+          }
+        } catch (e) {}
+        if (writes <= 5 || writes % 50 === 0) {
+          dlog('stage=savepicker-write n=' + writes + ' total=' + total);
+        }
+        return emitData(payload).then(function () { return undefined; });
+      },
+      seek: function () { return pagePromise(undefined); },
+      truncate: function () { return pagePromise(undefined); },
+      close: function () {
+        if (closed) return pagePromise(undefined);
+        closed = true;
+        ensureBegin();
+        dlog('stage=end via=showSaveFilePicker bytes=' + total +
+          ' writes=' + writes + ' file=' + filename);
+        if (b) { try { b.onEnd(token); } catch (e) {} }
+        return pagePromise(undefined);
+      },
+      abort: function (reason) {
+        closed = true;
+        dlog('stage=fail via=showSaveFilePicker reason=abort-' +
+          String(reason || '').slice(0, 80) + ' bytes=' + total);
+        if (b) {
+          try {
+            if (began) b.onFetchFailed(token, 'savepicker-abort');
+            else b.onInterceptFailed(token, url, filename, 'savepicker-abort');
+          } catch (e) {}
+        }
+        return pagePromise(undefined);
+      }
+    };
+    var handle = {
+      kind: 'file',
+      name: filename,
+      createWritable: function () {
+        dlog('stage=savepicker-createWritable file=' + filename);
+        return pagePromise(cloneForPage(writable));
+      },
+      getFile: function () {
+        try {
+          return pagePromise(new File([], filename, { type: mime || '' }));
+        } catch (e) { return pagePromise(null); }
+      },
+      queryPermission: function () { return pagePromise('granted'); },
+      requestPermission: function () { return pagePromise('granted'); }
+    };
+    return pagePromise(cloneForPage(handle));
+  }
+  function onNavigatorShare(orig, data) {
+    var files = null;
+    try { files = data && data.files; } catch (e) {}
+    dlog('stage=navigator-share files=' + (files ? files.length : 0) +
+      ' intentAgeMs=' + intentAgeMs() + ' top=' + (window === window.top));
+    if (files && files.length) {
+      claimIntent('navigator-share');
+      for (var i = 0; i < files.length; i++) {
+        var f = files[i];
+        var name = '';
+        try { name = String(f.name || ''); } catch (e) {}
+        runBlobDownload('share:///' + (name || 'download'), f,
+          name || (intent && intent.filename) || '', 'navigator-share');
+      }
+      return pagePromise(undefined);
+    }
+    if (orig) return orig.call(window.wrappedJSObject.navigator, data);
+    return pagePromise(undefined);
+  }
+  function onNavigatorCanShare(orig, data) {
+    try {
+      if (data && data.files && data.files.length) return true;
+    } catch (e) {}
+    if (orig) {
+      try { return !!orig.call(window.wrappedJSObject.navigator, data); }
+      catch (e) { return false; }
+    }
+    return false;
   }
 
   var hookState = {};
@@ -610,13 +795,32 @@
     }
     // 每项独立安装+回读校验，单项失败不拖垮其余项；重复调用
     // （DOMContentLoaded 复检）只补装被页面覆盖/首装失败的项。
+    // 校验修正（MDN Xray）：exportFunction 返回的是目标作用域
+    // placeholder，从隔离世界回读 pw.* 得到的是 Xray wrapper，
+    // 与 exported 恒不 ===，旧校验 readback-mismatch 是误报
+    // （真机 hook 实际生效）。正确判据：回读值存在、是函数、
+    // 且已不同于原函数（或 wrappedJSObject 解包后相同）。
+    function verifyHook(readBack, exported, orig) {
+      var rb = null;
+      try { rb = readBack(); } catch (e) { return 'readback-threw'; }
+      if (typeof rb !== 'function') return 'readback-not-function';
+      if (rb === exported) return 'identical';
+      try {
+        if (rb.wrappedJSObject && rb.wrappedJSObject === exported) {
+          return 'wrapped-identical';
+        }
+      } catch (e) {}
+      if (orig && rb === orig) return 'still-original';
+      return 'changed-from-original';
+    }
     function install(name, getOrig, makeHook, assign, readBack) {
       if (hookState[name] === 'ok') {
-        try {
-          if (readBack() === hookState[name + 'Fn']) return;
-          dlog('stage=hook-install item=' + name +
-            ' ok=false reason=overwritten-reinstalling');
-        } catch (e) {}
+        var v0 = verifyHook(readBack, hookState[name + 'Fn'],
+          hookState[name + 'Orig']);
+        if (v0 !== 'still-original' && v0 !== 'readback-not-function' &&
+            v0 !== 'readback-threw') return;
+        dlog('stage=hook-install item=' + name +
+          ' ok=false reason=overwritten-reinstalling verify=' + v0);
       }
       try {
         var orig = getOrig();
@@ -624,12 +828,14 @@
         var hook = makeHook(orig);
         var exported = exportFunction(hook, pw);
         assign(exported);
-        var ok = false;
-        try { ok = readBack() === exported; } catch (e) {}
+        var verify = verifyHook(readBack, exported, orig);
+        var ok = verify === 'identical' || verify === 'wrapped-identical' ||
+          verify === 'changed-from-original';
         hookState[name] = ok ? 'ok' : 'fail';
         hookState[name + 'Fn'] = exported;
+        hookState[name + 'Orig'] = orig;
         dlog('stage=hook-install item=' + name + ' ok=' + ok +
-          (ok ? '' : ' reason=readback-mismatch') +
+          ' verify=' + verify +
           ' top=' + (window === window.top));
       } catch (e) {
         hookState[name] = 'fail';
@@ -712,6 +918,89 @@
       },
       function (fn) { pw.open = fn; },
       function () { return pw.open; });
+    // 原生缺失的 API 也注入（showSaveFilePicker 在 Firefox 不存在）：
+    // orig 可为 undefined，校验只看回读为函数且非原值。
+    function installDefine(name, getOrig, makeHook, assign, readBack) {
+      if (hookState[name] === 'ok') {
+        var v0 = verifyHook(readBack, hookState[name + 'Fn'],
+          hookState[name + 'Orig']);
+        if (v0 !== 'still-original' && v0 !== 'readback-not-function' &&
+            v0 !== 'readback-threw') return;
+        dlog('stage=hook-install item=' + name +
+          ' ok=false reason=overwritten-reinstalling verify=' + v0);
+      }
+      try {
+        var orig = null;
+        try { orig = getOrig(); } catch (e) {}
+        var existed = typeof orig === 'function';
+        var hook = makeHook(existed ? orig : null);
+        var exported = exportFunction(hook, pw);
+        assign(exported);
+        var verify = verifyHook(readBack, exported, existed ? orig : null);
+        var ok = verify !== 'readback-not-function' &&
+          verify !== 'readback-threw' && verify !== 'still-original';
+        hookState[name] = ok ? 'ok' : 'fail';
+        hookState[name + 'Fn'] = exported;
+        hookState[name + 'Orig'] = existed ? orig : null;
+        dlog('stage=hook-install item=' + name + ' ok=' + ok +
+          ' verify=' + verify + ' existed=' + existed +
+          ' top=' + (window === window.top));
+      } catch (e) {
+        hookState[name] = 'fail';
+        dlog('stage=hook-install item=' + name + ' ok=false reason=' +
+          String(e && e.message || e).slice(0, 120) +
+          ' top=' + (window === window.top));
+      }
+    }
+    installDefine('window.showSaveFilePicker',
+      function () { return pw.showSaveFilePicker; },
+      function () {
+        return function (options) { return onShowSaveFilePicker(options); };
+      },
+      function (fn) { pw.showSaveFilePicker = fn; },
+      function () { return pw.showSaveFilePicker; });
+    installDefine('navigator.share',
+      function () { return pw.navigator && pw.navigator.share; },
+      function (orig) {
+        return function (data) { return onNavigatorShare(orig, data); };
+      },
+      function (fn) {
+        try { pw.navigator.share = fn; }
+        catch (e) {
+          Object.defineProperty(pw.navigator, 'share',
+            { value: fn, configurable: true, writable: true });
+        }
+      },
+      function () { return pw.navigator.share; });
+    installDefine('navigator.canShare',
+      function () { return pw.navigator && pw.navigator.canShare; },
+      function (orig) {
+        return function (data) { return onNavigatorCanShare(orig, data); };
+      },
+      function (fn) {
+        try { pw.navigator.canShare = fn; }
+        catch (e) {
+          Object.defineProperty(pw.navigator, 'canShare',
+            { value: fn, configurable: true, writable: true });
+        }
+      },
+      function () { return pw.navigator.canShare; });
+    installDefine('navigator.msSaveBlob',
+      function () { return pw.navigator && pw.navigator.msSaveBlob; },
+      function () {
+        return function (blob, filename) {
+          dlog('stage=msSaveBlob file=' + (filename || '-') +
+            ' size=' + (blob && blob.size || 0));
+          claimIntent('msSaveBlob');
+          runBlobDownload('mssave:///' + (filename || 'download'), blob,
+            filename || '', 'msSaveBlob');
+          return true;
+        };
+      },
+      function (fn) {
+        try { pw.navigator.msSaveBlob = fn; } catch (e) {}
+      },
+      function () { return pw.navigator.msSaveBlob; });
   }
   installPageHooks();
   // document_start 时页面对象可能尚未齐备/被后续脚本覆盖：
