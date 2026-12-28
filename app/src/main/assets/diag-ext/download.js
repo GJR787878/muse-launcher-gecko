@@ -30,7 +30,7 @@
 
   var CHUNK = 1048576; // gecko36: 1MB 块减少桥往返
   var INTENT_WINDOW_MS = 15000;
-  var STRONG_INTENT_WINDOW_MS = 60000; // 大文件经 WS 传输慢，意图等待 60s
+  var STRONG_INTENT_WINDOW_MS = 180000; // gecko37 大文件经 WS 传输慢，意图等待 180s
   // createObjectURL 无 a.click 文件名时可认领的意图年龄上限：
   // 超过则多半是页面自身 blob（头像/预览刷新），不误认领。
   var BLOB_CLAIM_MAX_AGE_MS = 10000;
