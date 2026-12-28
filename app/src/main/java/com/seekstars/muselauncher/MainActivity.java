@@ -5727,13 +5727,29 @@ public class MainActivity extends AppCompatActivity {
                     + " url=" + DiagLog.safeUrl(url));
             boolean isHttp = url != null && (url.regionMatches(true, 0, "http://", 0, 7)
                     || url.regionMatches(true, 0, "https://", 0, 8));
-            if (isHttp) {
+            // 清 onInterceptStart 占位 session/横幅：旧版只 toast，
+            // 占位 session 挂到看门狗 60s 才收（http 兜底时还会与
+            // 新 session 并存、误报超时）。superseded=已被其它路
+            // 接管让行，不报失败。
+            WebDownloadSession placeholder = token != null
+                    ? activeWebDownloads.remove(token) : null;
+            if (placeholder != null) placeholder.cancelled = true;
+            boolean superseded = reason != null && reason.startsWith("superseded");
+            if (isHttp && !superseded) {
                 long accountId = bridgeAccountId >= 0 ? bridgeAccountId
                         : (store != null ? store.getCurrentId() : -1L);
                 WebView handle = webViews != null ? webViews.get(accountId) : null;
                 handleWebDownload(handle, accountId, url, null, filename, null);
             } else {
-                runOnUiThread(() -> toast(getString(R.string.toast_download_failed)));
+                runOnUiThread(() -> {
+                    if (token != null && token.equals(bannerDownloadToken)) {
+                        bannerDownloadToken = null;
+                        hideDownloadBannerAnimated();
+                    }
+                    if (!superseded) {
+                        toast(getString(R.string.toast_download_failed));
+                    }
+                });
             }
         }
 
