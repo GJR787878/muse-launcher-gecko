@@ -13144,37 +13144,49 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** 仅在用户主动点击「同步头像与名称」按钮时触发：确保目标账号切到前台可见后再抓取其顶部 Muse 角色头像与自定义名称。 */
+    /** 仅在用户主动点击「同步头像与名称」按钮时触发：确保目标账号切到前台可见后，
+     *  经 GeckoEngine 下发 profilesync-control，profilesync.js 在隔离世界提取
+     *  顶部 Muse 角色头像与自定义名称并经 MusePool.onProfileSync 回传。 */
     private void syncAccountProfileOnline(long accountId) {
         if (store == null) return;
         Account a = store.findById(accountId);
         if (a == null) return;
         toast(getString(R.string.toast_profile_syncing, a.name));
-        WebView wv = webViews.get(accountId);
-        boolean alreadyLoaded = wv != null && Boolean.TRUE.equals(webLoaded.get((int) accountId))
-                && MuseUrlHelper.isMusePage(wv.getUrl());
+        boolean hasSession = geckoEngine != null && geckoEngine.hasSession(accountId);
+        boolean alreadyLoaded = hasSession
+                && Boolean.TRUE.equals(webLoaded.get((int) accountId));
+        DiagLog.log("[profilesync]", "stage=trigger acct=" + accountId
+                + " hasSession=" + hasSession + " loaded=" + alreadyLoaded
+                + " current=" + (geckoEngine != null ? geckoEngine.currentAccountId() : -1));
         if (alreadyLoaded) {
-            if (wv != currentWebView) {
+            if (geckoEngine.currentAccountId() != accountId) {
                 switchTo(accountId, false);
-                final WebView targetWv = webViews.get(accountId);
-                if (targetWv != null) {
-                    targetWv.postDelayed(() -> executeOnlineProfileSyncOnWebView(targetWv, accountId), 450L);
-                }
+                mainHandler.postDelayed(
+                        () -> executeOnlineProfileSync(accountId, "switch-front"), 450L);
             } else {
-                executeOnlineProfileSyncOnWebView(wv, accountId);
+                executeOnlineProfileSync(accountId, "already-front");
             }
             return;
         }
+        // 账号未加载：pending，页面加载完成回调（pendingProfileSyncAccountId
+        // 两处）再下发；GeckoEngine 侧另有 port 未就绪重试兜底。
         pendingProfileSyncAccountId = accountId;
+        DiagLog.log("[profilesync]", "stage=trigger pending acct=" + accountId
+                + " (wait page load)");
         switchTo(accountId, false);
     }
 
+    private void executeOnlineProfileSync(long accountId, String source) {
+        if (isFinishing() || isDestroyed() || geckoEngine == null) return;
+        DiagLog.log("[profilesync]", "stage=session acct=" + accountId
+                + " source=" + source
+                + " hasSession=" + geckoEngine.hasSession(accountId));
+        geckoEngine.profileSyncControl(accountId, source, null);
+    }
+
     private void executeOnlineProfileSyncOnWebView(WebView wv, long accountId) {
-        if (wv == null || isFinishing() || isDestroyed()) return;
-        try {
-            wv.evaluateJavascript(AccountProfileSyncHelper.buildExtractOnlineProfileScript(), null);
-        } catch (Exception ignored) {
-        }
+        // 兼容旧加载完成回调签名：不再走 WebView 页面 eval，统一走 control 下发。
+        executeOnlineProfileSync(accountId, "page-loaded");
     }
 
     private void handleProfileSyncResult(long accountId, String rawJson) {
@@ -13182,7 +13194,13 @@ public class MainActivity extends AppCompatActivity {
         Account a = store.findById(accountId);
         if (a == null) return;
         AccountProfileSyncHelper.SyncedProfile synced = AccountProfileSyncHelper.parseProfileSyncJson(rawJson);
+        DiagLog.log("[profilesync]", "stage=recv acct=" + accountId
+                + " len=" + (rawJson != null ? rawJson.length() : 0)
+                + " name=" + (synced != null && !synced.name.isEmpty() ? synced.name : "(empty)")
+                + " avatarBytes~" + (synced != null
+                        ? Math.round(synced.avatarDataUrl.length() * 3.0 / 4) : 0));
         if (synced == null || !synced.hasAnyData()) {
+            DiagLog.log("[profilesync]", "stage=fail acct=" + accountId + " reason=empty-result");
             toast(getString(R.string.toast_profile_sync_empty));
             return;
         }
@@ -13217,6 +13235,8 @@ public class MainActivity extends AppCompatActivity {
                     target.hasImage = true;
                     AvatarStore.evict(accountId);
                 }
+                DiagLog.log("[profilesync]", "stage=saved acct=" + accountId
+                        + " nameChanged=" + nameChanged + " avatar=" + finalSavedAvatar);
                 if (nameChanged || finalSavedAvatar) {
                     store.save();
                     ShortcutsHelper.refresh(MainActivity.this, target,
