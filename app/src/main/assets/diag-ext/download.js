@@ -25,10 +25,10 @@
 // createObjectURL/anchor-click/window-open/trigger/begin/end/fail。
 (function () {
   'use strict';
-  var VERSION = '2.5';
+  var VERSION = '2.6';
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
-  var CHUNK = 245760;
+  var CHUNK = 1048576; // gecko36: 1MB 块减少桥往返
   var INTENT_WINDOW_MS = 15000;
   var STRONG_INTENT_WINDOW_MS = 60000; // 大文件经 WS 传输慢，意图等待 60s
   // createObjectURL 无 a.click 文件名时可认领的意图年龄上限：
@@ -100,13 +100,16 @@
   // gecko35 背压：native chunk 落盘后 ack，JS 最多 ACK_WINDOW 块
   // 在途（约 3.9MB），大文件不再瞬间灌满 native 缓冲溢出。
   // ack 10s 未到则放行（防旧 native/异常时死等），记 ack-timeout。
-  var ACK_WINDOW = 16;
+  var ACK_WINDOW = 32; // gecko36: 32MB 在途
   var ackState = {}; // token -> {sent, acked, waiters:[fn]}
   window.__museDownloadAck = function (token, bytes) {
     var st = ackState[token];
     if (!st) return;
-    st.acked++;
-    st.ackedBytes = bytes || st.ackedBytes;
+    // gecko36 累计 ack：bytes 为 native 已写总字节，ack 丢失/合并
+    // 不再错位（旧版 acked++，迟到 ack 使窗口长期满、每 10s 超时放行）。
+    if (bytes > st.ackedBytes) st.ackedBytes = bytes;
+    var byBytes = Math.ceil(st.ackedBytes / CHUNK);
+    if (byBytes > st.acked) st.acked = byBytes;
     var w = st.waiters.splice(0, st.waiters.length);
     w.forEach(function (fn) { try { fn(); } catch (e) {} });
   };
@@ -120,7 +123,7 @@
           ' acked=' + st.acked);
         st.acked = st.sent; // 放行后续，避免连环超时
         resolve();
-      }, 10000);
+      }, 3000);
       st.waiters.push(function () {
         if (done) return;
         done = true;
@@ -259,7 +262,7 @@
     if (intent.strong) {
       var b = bridge();
       if (b && typeof b.onIntentStart === 'function') {
-        try { b.onIntentStart(intent.id, intent.filename || intent.text || ''); }
+        try { b.onIntentStart(intent.id, intent.filename || ''); }
         catch (e) { dlog('stage=fail reason=intent-banner ' + (e && e.message)); }
       } else {
         dlog('stage=fail reason=intent-banner-bridge-missing');
@@ -552,9 +555,25 @@
       var href = a ? (a.href || '') : '';
       var hasDownload = !!(a && a.hasAttribute('download'));
       var reason = href ? downloadReason(href, hasDownload) : '';
-      var intentText = btnText || aText || targetText;
-      var nameMatch = FILE_NAME_RE.exec(intentText);
-      var strong = STRONG_INTENT_RE.test(intentText) || !!nameMatch;
+      // gecko36: 输入框/textarea/contenteditable 内点击永不触发 intent
+      // （用户打字含「下载」曾误触发，横幅显示输入内容）。
+      var editable = el && el.closest
+        ? el.closest('input,textarea,[contenteditable="true"],[contenteditable=""]')
+        : null;
+      if (editable && !(btn && !editable.contains(btn))) {
+        if (clickLogAllowed(false)) {
+          dlog('stage=click-skip reason=editable target=' + targetTag +
+            ' top=' + (window === window.top));
+        }
+        return;
+      }
+      var intentText = btnText || aText;
+      var nameMatch = (btn || a) ? FILE_NAME_RE.exec(intentText) : null;
+      // gecko36 强意图只认按钮/菜单项文本精确匹配（或文件名），
+      // 不再对任意文本做包含匹配。
+      var exactStrong = /^(下载|保存|导出|download|save|export)$/i
+        .test((btnText || '').trim());
+      var strong = exactStrong || !!nameMatch;
       if (clickLogAllowed(strong || !!reason)) {
         dlog('stage=click n=' + clickSeen + ' target=' + targetTag +
           ' text=[' + targetText + ']' +
@@ -583,9 +602,9 @@
       // 无下载特征的 button/menuitem/a 点击：开意图窗。页面 JS
       // 随后 fetch 文件 API / createObjectURL / 临时 a.click /
       // 附件响应任一出现，都能与本窗匹配接管。
-      if (btn || a || strong) {
+      if (btn || a) {
         openIntent(strong, intentText, nameMatch ? nameMatch[0] : '',
-          btn ? 'button' : (a ? 'anchor' : 'text'), btn || a || null);
+          btn ? 'button' : 'anchor', btn || a || null);
       }
     } catch (e) {
       dlog('stage=fail reason=click-handler ' + (e && e.message));
