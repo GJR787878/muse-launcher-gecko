@@ -25,12 +25,15 @@
 // createObjectURL/anchor-click/window-open/trigger/begin/end/fail。
 (function () {
   'use strict';
-  var VERSION = '2.1-multi';
+  var VERSION = '2.2-multi';
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
   var CHUNK = 245760;
   var INTENT_WINDOW_MS = 15000;
-  var STRONG_INTENT_WINDOW_MS = 30000; // 大文件经 WS 传输可达数十秒
+  var STRONG_INTENT_WINDOW_MS = 60000; // 大文件经 WS 传输慢，意图等待 60s
+  // createObjectURL 无 a.click 文件名时可认领的意图年龄上限：
+  // 超过则多半是页面自身 blob（头像/预览刷新），不误认领。
+  var BLOB_CLAIM_MAX_AGE_MS = 10000;
   // createObjectURL 强意图命中后等临时 a.click 补文件名的宽限；
   // a.click 通常同任务紧随其后，到了立即接管不等满宽限。宽限内
   // background 的 fetch-attachment 若已认领同一意图，blob 路让行
@@ -522,6 +525,28 @@
         ' top=' + (window === window.top));
     }
     if (!inWindow || !intent.strong || size <= 0) return;
+    // 认领收紧（gecko31 真机误认领：点击 20s 后页面头像
+    // image/webp blob 被 graceExpired 接管）：媒体类 blob
+    // （image/video/audio）无临时 a[download] 文件名永不认领，
+    // 页面头像/预览/播放器都走这类；非媒体文件类
+    // （application/*、text/* 等）且意图年龄 <10s 才进宽限
+    // 等 a.click 补名/到期接管。媒体真下载由 a.click 带
+    // 文件名路径认领（onAnchorClick 不受此限）。
+    var mimeBase = String(type || '').split(';')[0].trim().toLowerCase();
+    var isMedia = /^(image|video|audio)\//.test(mimeBase);
+    var ageMs = intentAgeMs();
+    if (isMedia) {
+      dlog('stage=claim-rejected reason=media-blob type=' + (type || '-') +
+        ' size=' + size + ' intentAgeMs=' + ageMs +
+        ' top=' + (window === window.top));
+      return;
+    }
+    if (ageMs > BLOB_CLAIM_MAX_AGE_MS) {
+      dlog('stage=claim-rejected reason=intent-too-old type=' +
+        (type || '-') + ' size=' + size + ' intentAgeMs=' + ageMs +
+        ' top=' + (window === window.top));
+      return;
+    }
     if (pendingBlob) {
       dlog('stage=dedup-suppressed via=createObjectURL reason=pending-blob' +
         ' size=' + size);
@@ -559,6 +584,19 @@
       ' claimedBy=' + (intent && intent.claimedBy || '-') +
       ' top=' + (window === window.top));
     if (!reason) return false;
+    // 媒体 blob 无 a[download] 文件名不认领（同 createObjectURL
+    // 收紧规则）；带文件名（filename 非空）才放行媒体真下载。
+    if (schemeOf(href) === 'blob' && !filename) {
+      var rec0 = blobMap[href];
+      var t0 = rec0 && rec0.type
+        ? String(rec0.type).split(';')[0].trim().toLowerCase() : '';
+      if (/^(image|video|audio)\//.test(t0)) {
+        dlog('stage=claim-rejected reason=media-blob-no-filename type=' + t0 +
+          ' intentAgeMs=' + intentAgeMs() +
+          ' top=' + (window === window.top));
+        return false;
+      }
+    }
     var name = filename || (intent && intent.filename) || '';
     // pendingBlob 同 URL：采用 a[download] 文件名立即接管
     if (pendingBlob && pendingBlob.url === href) {
