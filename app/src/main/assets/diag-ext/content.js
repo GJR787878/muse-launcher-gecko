@@ -61,7 +61,7 @@
   var isoCancelled = {};
   window.__museCancelDownload = function (token) { isoCancelled[token] = true; };
   window.MuseDownload = isoBridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed",
-    "onInterceptStart", "onInterceptBegin", "onInterceptFailed", "onLongPressImage"]);
+    "onInterceptStart", "onInterceptBegin", "onInterceptFailed", "onLongPressImage", "onIntentStart"]);
   window.MuseDownload.isCancelled = function (token) { return !!isoCancelled[token]; };
 
   // ---- 页面世界脚本：hook + eval 执行器 ----
