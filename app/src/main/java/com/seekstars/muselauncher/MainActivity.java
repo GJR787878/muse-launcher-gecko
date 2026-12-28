@@ -5802,6 +5802,15 @@ public class MainActivity extends AppCompatActivity {
         public void onIntentStart(String intentId, String filename) {
             if (intentId == null || intentId.isEmpty()
                     || activeWebDownloads.containsKey(intentId)) return;
+            // gecko36: 已有真实下载进行中时新 intent 不覆盖横幅
+            // （百分比曾被后续误触发 intent 的准备横幅盖掉）。
+            for (WebDownloadSession s : activeWebDownloads.values()) {
+                if (!s.cancelled && !"intent-waiting".equals(s.phase)) {
+                    DiagLog.log("[download]", "stage=intent-skip reason=active-download"
+                            + " id=" + intentId + " activeFile=" + s.displayName);
+                    return;
+                }
+            }
             long accountId = bridgeAccountId >= 0 ? bridgeAccountId
                     : (store != null ? store.getCurrentId() : -1L);
             supersedeIntentPlaceholder(accountId, "new-intent");
