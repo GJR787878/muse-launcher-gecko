@@ -396,6 +396,12 @@
         var isAttachment = /attachment/i.test(cd);
         var isOctet = /application\/octet-stream/i.test(ct);
         if (!isAttachment && !isOctet) return;
+        if (/(speed-insights|\/vitals(\?|$)|analytics|beacon|\/collect(\?|$)|\/telemetry)/i.test(details.url || "") || cl === 0) {
+          diag("download", "[download] stage=claim-rejected via=attachment-response" +
+            " reason=" + (cl === 0 ? "zero-length" : "analytics-url") +
+            " length=" + cl + " url=" + safeUrl(details.url));
+          return;
+        }
         diag("download", "[download] stage=trigger via=attachment-response" +
           " type=" + details.type + " frameId=" + details.frameId +
           " cd=" + (cd ? "yes" : "no") + " mime=" + ct +
@@ -429,6 +435,7 @@
   var dlIntents = {}; // tabId -> {id, at, strong, frameId, claimedBy, pendingTimer, pending}
   var dlCandidateLogCount = 0, dlCandidateLogWindow = 0;
   var DL_FILE_CT_RE = /^(application\/(octet-stream|pdf|zip|x-zip-compressed|x-rar-compressed|x-7z-compressed|gzip|x-gzip|x-tar|msword|vnd\.openxmlformats-officedocument\.[a-z.]+|vnd\.ms-[a-z]+|epub\+zip|x-mobipocket-ebook|x-msdownload|x-apple-diskimage|vnd\.android\.package-archive)|image\/(png|jpe?g|gif|webp|svg\+xml|bmp|x-icon)|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+|font\/[a-z0-9.+-]+|text\/csv)/i;
+  var DL_ANALYTICS_RE = /(speed-insights|\/vitals(\?|$)|analytics|beacon|\/collect(\?|$)|\/track(\?|$)|\/telemetry|\/metrics(\?|$)|google-analytics|googletagmanager|segment\.io|mixpanel|amplitude|sentry\.io|\/rum(\?|$))/i;
   function dlCandidateKind(cd, ct) {
     if (/attachment/i.test(cd || "")) return "cd-attachment";
     var mime = String(ct || "").split(";")[0].trim().toLowerCase();
@@ -535,12 +542,22 @@
         }
         var kind = dlCandidateKind(cd, ct);
         if (!kind) return;
-        var decision = "log-only";
-        if (!inWindow) decision = "no-intent-window";
-        else if (rec.claimedBy) decision = "claimed-by-" + rec.claimedBy;
+        // gecko33 误认领收紧：vitals 类 text/plain length=0 POST
+        // 曾在意图 42s 后被 takeover。takeover 只认 CD attachment、
+        // octet-stream、明确文件 mime 且 length>0（未知长度仅 CD
+        // 明确时放行）；其余一律 claim-rejected 并细分原因。
+        var method = String(details.method || "GET").toUpperCase();
+        var decision = "log-only", rejectReason = "";
+        if (!inWindow) { decision = "claim-rejected"; rejectReason = "no-intent-window"; }
+        else if (rec.claimedBy) { decision = "claim-rejected"; rejectReason = "claimed-by-" + rec.claimedBy; }
+        else if (DL_ANALYTICS_RE.test(details.url || "")) { decision = "claim-rejected"; rejectReason = "analytics-url"; }
+        else if (cl === 0) { decision = "claim-rejected"; rejectReason = "zero-length"; }
+        else if (kind === "text-plain") { decision = "claim-rejected"; rejectReason = "text-plain-no-cd"; }
+        else if (method !== "GET" && ageMs > 15000) { decision = "claim-rejected"; rejectReason = "post-intent-too-old"; }
+        else if (kind !== "cd-attachment" && cl < 0) { decision = "claim-rejected"; rejectReason = "unknown-length-no-cd"; }
         else if (kind === "cd-attachment") decision = "takeover";
         else if (rec.strong) decision = "takeover";
-        else decision = "weak-intent-file-type";
+        else { decision = "claim-rejected"; rejectReason = "weak-intent-file-type"; }
         var now = Date.now();
         if (now - dlCandidateLogWindow > 60000) {
           dlCandidateLogWindow = now; dlCandidateLogCount = 0;
@@ -552,7 +569,8 @@
             " cd=" + (cd ? "yes" : "no") + " mime=" + ct + " length=" + cl +
             " intent=" + (rec ? rec.id : "none") + " intentAgeMs=" + ageMs +
             " strong=" + !!(rec && rec.strong) +
-            " decision=" + decision + " url=" + safeUrl(details.url));
+            " decision=" + decision + (rejectReason ? " reason=" + rejectReason : "") +
+            " url=" + safeUrl(details.url));
         }
         if (decision !== "takeover") return;
         var cand = {
