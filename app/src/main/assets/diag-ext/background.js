@@ -402,12 +402,175 @@
           " length=" + cl + " url=" + safeUrl(details.url));
         send({
           type: "download-created", downloadId: -1, url: details.url,
-          filename: cd, mime: ct, fileSize: cl, referrer: details.originUrl || ""
+          filename: cd, mime: ct, fileSize: cl, referrer: details.originUrl || "",
+          via: "attachment-response"
         });
       } catch (e) {}
     }, { urls: ["<all_urls>"] }, ["responseHeaders"]);
   } catch (e) {
     diag("download", "[download] stage=fail reason=attachment-listener " + e.message);
+  }
+
+  // fetch/XHR 附件响应兜底（gecko30）：muse.ai 文件下载大概率
+  // 按钮 JS fetch 文件 API -> blob -> 临时 a.click，导航附件监听与
+  // downloads 事件都看不见。download.js 点击开 15s 意图窗经
+  // runtime 消息报到这里（按 sender.tab.id 记）；fetch/XHR 响应
+  // 带 Content-Disposition: attachment / octet-stream / 文件类
+  // content-type 且与意图窗吻合时，回 native 接管下载
+  // （download-created -> handleWebDownload 建 session 弹横幅 ->
+  // download-control 回 download.js 同 cookie/代理重 fetch）。
+  // 误拦防护：json/text/html 等普通 API 一律不算候选（CD
+  // attachment 除外，那本身就是下载信号）；octet/文件类须强意图
+  // （按钮文本含下载关键词/文件名），CD attachment 弱意图即可；
+  // 无意图窗只记候选日志不接管。意图单次认领：download.js 的
+  // blob/anchor 路先认领则本路抑制，反之本路认领后通知 content
+  // 让 blob 路让行，避免双份。POST 候选重 fetch 只能发 GET 大
+  // 概率失败，延迟 2.5s 等 blob 路认领，超时才接管。
+  var dlIntents = {}; // tabId -> {id, at, strong, frameId, claimedBy, pendingTimer, pending}
+  var dlCandidateLogCount = 0, dlCandidateLogWindow = 0;
+  var DL_FILE_CT_RE = /^(application\/(octet-stream|pdf|zip|x-zip-compressed|x-rar-compressed|x-7z-compressed|gzip|x-gzip|x-tar|msword|vnd\.openxmlformats-officedocument\.[a-z.]+|vnd\.ms-[a-z]+|epub\+zip|x-mobipocket-ebook|x-msdownload|x-apple-diskimage|vnd\.android\.package-archive)|image\/(png|jpe?g|gif|webp|svg\+xml|bmp|x-icon)|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+|font\/[a-z0-9.+-]+|text\/csv)/i;
+  function dlCandidateKind(cd, ct) {
+    if (/attachment/i.test(cd || "")) return "cd-attachment";
+    var mime = String(ct || "").split(";")[0].trim().toLowerCase();
+    if (!mime) return "";
+    // 普通 API 响应不拦（强意图窗内也一样，页面下载接口若回
+    // json 只可能是错误/元数据，真文件必带 CD 或文件类 type）
+    if (/^(application\/json|text\/(html|javascript|css|xml)|application\/(javascript|xml|xhtml\+xml))/.test(mime)) return "";
+    if (mime === "application/octet-stream") return "octet-stream";
+    if (DL_FILE_CT_RE.test(mime)) return "file-content-type";
+    if (mime === "text/plain") return "text-plain";
+    return "";
+  }
+  function dlTakeover(tabId, intentRec, cand, via) {
+    intentRec.claimedBy = via;
+    if (intentRec.pendingTimer) {
+      clearTimeout(intentRec.pendingTimer);
+      intentRec.pendingTimer = null;
+      intentRec.pending = null;
+    }
+    diag("download", "[download] stage=fetch-attachment-takeover kind=" + cand.kind +
+      " method=" + cand.method + " tab=" + tabId +
+      " intent=" + intentRec.id + " intentAgeMs=" + (Date.now() - intentRec.at) +
+      " strong=" + intentRec.strong + " mime=" + cand.ct +
+      " length=" + cand.cl + " url=" + safeUrl(cand.url));
+    send({
+      type: "download-created", downloadId: -1, url: cand.url,
+      filename: cand.cd, mime: cand.ct, fileSize: cand.cl,
+      referrer: cand.referrer, via: "fetch-attachment-" + cand.kind
+    });
+    // 通知 content 的 blob/anchor 路让行（同一意图已认领）
+    try {
+      var pr = browser.tabs.sendMessage(tabId,
+        { type: "download-fetch-claimed", intentId: intentRec.id, url: cand.url },
+        { frameId: intentRec.frameId });
+      if (pr && pr.catch) pr.catch(function () {});
+    } catch (e) {}
+  }
+  try {
+    browser.runtime.onMessage.addListener(function (msg, sender) {
+      if (!msg || (msg.type !== "download-intent-window" &&
+                   msg.type !== "download-intent-claim")) return;
+      var tabId = sender && sender.tab && typeof sender.tab.id === "number"
+        ? sender.tab.id : -1;
+      if (tabId < 0) return;
+      if (msg.type === "download-intent-window") {
+        var prev = dlIntents[tabId];
+        if (prev && prev.pendingTimer) clearTimeout(prev.pendingTimer);
+        dlIntents[tabId] = {
+          id: String(msg.intentId || ""), at: Date.now(),
+          strong: !!msg.strong,
+          frameId: sender && typeof sender.frameId === "number" ? sender.frameId : 0,
+          claimedBy: "", pendingTimer: null, pending: null
+        };
+        diag("download", "[download] stage=intent-window tab=" + tabId +
+          " frame=" + dlIntents[tabId].frameId +
+          " id=" + dlIntents[tabId].id + " strong=" + dlIntents[tabId].strong +
+          " windowMs=" + (msg.windowMs || 15000));
+      } else {
+        var rec = dlIntents[tabId];
+        if (rec && rec.id === String(msg.intentId || "") && !rec.claimedBy) {
+          rec.claimedBy = String(msg.via || "content");
+          if (rec.pendingTimer) {
+            clearTimeout(rec.pendingTimer);
+            rec.pendingTimer = null;
+            diag("download", "[download] stage=dedup-suppressed" +
+              " via=fetch-attachment reason=claimed-by-" + rec.claimedBy +
+              " tab=" + tabId + " intent=" + rec.id +
+              " url=" + safeUrl(rec.pending ? rec.pending.url : ""));
+            rec.pending = null;
+          }
+        }
+      }
+    });
+  } catch (e) {
+    diag("download", "[download] stage=fail reason=intent-listener " + e.message);
+  }
+  try {
+    browser.webRequest.onHeadersReceived.addListener(function (details) {
+      try {
+        if (details.type !== "xmlhttprequest") return;
+        if (details.statusCode < 200 || details.statusCode >= 300) return;
+        var cd = "", ct = "", cl = -1;
+        (details.responseHeaders || []).forEach(function (h) {
+          var n = String(h.name || "").toLowerCase();
+          if (n === "content-disposition") cd = h.value || "";
+          else if (n === "content-type") ct = h.value || "";
+          else if (n === "content-length") cl = parseInt(h.value || "-1", 10);
+        });
+        var kind = dlCandidateKind(cd, ct);
+        if (!kind) return;
+        var tabId = details.tabId;
+        var rec = tabId >= 0 ? dlIntents[tabId] : null;
+        var ageMs = rec ? Date.now() - rec.at : -1;
+        var inWindow = !!rec && ageMs <= 15000;
+        var decision = "log-only";
+        if (!inWindow) decision = "no-intent-window";
+        else if (rec.claimedBy) decision = "claimed-by-" + rec.claimedBy;
+        else if (kind === "cd-attachment") decision = "takeover";
+        else if (rec.strong) decision = "takeover";
+        else decision = "weak-intent-file-type";
+        var now = Date.now();
+        if (now - dlCandidateLogWindow > 60000) {
+          dlCandidateLogWindow = now; dlCandidateLogCount = 0;
+        }
+        if (decision === "takeover" || ++dlCandidateLogCount <= 30) {
+          diag("download", "[download] stage=fetch-attachment-candidate kind=" + kind +
+            " method=" + details.method + " status=" + details.statusCode +
+            " tab=" + tabId + " frameId=" + details.frameId +
+            " cd=" + (cd ? "yes" : "no") + " mime=" + ct + " length=" + cl +
+            " intent=" + (rec ? rec.id : "none") + " intentAgeMs=" + ageMs +
+            " strong=" + !!(rec && rec.strong) +
+            " decision=" + decision + " url=" + safeUrl(details.url));
+        }
+        if (decision !== "takeover") return;
+        var cand = {
+          kind: kind, method: details.method, url: details.url,
+          cd: cd, ct: ct, cl: cl, referrer: details.originUrl || ""
+        };
+        if (String(details.method || "GET").toUpperCase() !== "GET") {
+          // POST 导出：重 fetch 只能 GET，先等 blob/anchor 路认领
+          if (rec.pendingTimer) clearTimeout(rec.pendingTimer);
+          rec.pending = cand;
+          rec.pendingTimer = setTimeout(function () {
+            rec.pendingTimer = null;
+            var p = rec.pending;
+            rec.pending = null;
+            if (!p || rec.claimedBy) return;
+            diag("download", "[download] stage=fetch-attachment-post-grace-expired" +
+              " tab=" + tabId + " intent=" + rec.id +
+              " note=refetch-will-be-GET url=" + safeUrl(p.url));
+            dlTakeover(tabId, rec, p, "fetch-attachment-post");
+          }, 2500);
+          diag("download", "[download] stage=fetch-attachment-pending" +
+            " reason=non-get-grace tab=" + tabId + " intent=" + rec.id +
+            " graceMs=2500 url=" + safeUrl(details.url));
+          return;
+        }
+        dlTakeover(tabId, rec, cand, "fetch-attachment");
+      } catch (e) {}
+    }, { urls: ["<all_urls>"] }, ["responseHeaders"]);
+  } catch (e) {
+    diag("download", "[download] stage=fail reason=fetch-attachment-listener " + e.message);
   }
 
   // gecko22: 全账号实时小窗只走 tabs.captureTab。content 请求自己所在
