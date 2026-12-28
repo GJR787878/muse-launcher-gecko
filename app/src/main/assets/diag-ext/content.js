@@ -60,7 +60,8 @@
     "onStandaloneQuota"]);
   var isoCancelled = {};
   window.__museCancelDownload = function (token) { isoCancelled[token] = true; };
-  window.MuseDownload = isoBridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed"]);
+  window.MuseDownload = isoBridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed",
+    "onInterceptBegin", "onInterceptFailed", "onLongPressImage"]);
   window.MuseDownload.isCancelled = function (token) { return !!isoCancelled[token]; };
 
   // ---- 页面世界脚本：hook + eval 执行器 ----
@@ -349,7 +350,8 @@
       "onStandaloneQuota"]);
     var cancelledDownloads = {};
     window.__museCancelDownload = function (token) { cancelledDownloads[token] = true; };
-    window.MuseDownload = bridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed"]);
+    window.MuseDownload = bridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed",
+      "onInterceptBegin", "onInterceptFailed", "onLongPressImage"]);
     window.MuseDownload.isCancelled = function (token) { return !!cancelledDownloads[token]; };
 
     // eval 执行器（JsBridge / AutoApprove / 探针统一入口）
@@ -630,6 +632,22 @@
         } else {
           window.postMessage({ __muse: NONCE, type: "eval", id: msg.id, script: msg.script }, "*");
         }
+      } else if (msg.type === "download-control") {
+        var dl = window.__museDownloadModule;
+        diag("download", "[download] stage=recv control-received" +
+          " module=" + (dl ? dl.version : "MISSING") +
+          " top=" + (window === window.top));
+        try {
+          if (!dl) throw new Error("download.js not loaded");
+          dl.run(msg.token, msg.url, msg.filename);
+        } catch (e) {
+          diag("download", "[download] stage=fail control-FAILED " + e.message);
+          // 回 native 走 onFetchFailed：http 原生重下兜底，blob 报错
+          send({ type: "bridge", name: "MuseDownload", method: "onFetchFailed",
+            args: [String(msg.token || ""), "control-failed:" + e.message],
+            url: safeUrl(location.href) });
+        }
+        send({ type: "download-ack", url: safeUrl(location.href) });
       } else if (msg.type === "download-cancel") {
         if (window.__museCancelDownload) window.__museCancelDownload(String(msg.token || ""));
         window.postMessage({ __muse: NONCE, type: "eval", id: -1,
@@ -745,6 +763,7 @@
     quotaModule: !!(window.__museQuotaProbe),
     taskprobeModule: !!(window.__museTaskProbe),
     profilesyncModule: !!(window.__museProfileSync),
+    downloadModule: !!(window.__museDownloadModule),
     readyState: document.readyState });
   diag("chain", "content-loaded url=" + safeUrl(location.href) + " top=" + (window === window.top) +
     " readyState=" + document.readyState + " hookInstalled=" + hookInstalled +
@@ -752,5 +771,6 @@
     " quotaModule=" + (window.__museQuotaProbe ? window.__museQuotaProbe.version : "MISSING") +
     " taskprobeModule=" + (window.__museTaskProbe ? window.__museTaskProbe.version : "MISSING") +
     " profilesyncModule=" + (window.__museProfileSync ? window.__museProfileSync.version : "MISSING") +
+    " downloadModule=" + (window.__museDownloadModule ? window.__museDownloadModule.version : "MISSING") +
     " port=" + !!port);
 })();
