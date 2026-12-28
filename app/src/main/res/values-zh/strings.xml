@@ -626,9 +626,9 @@
     <string name="toast_notify_on">系统通知已开启</string>
     <string name="toast_notify_off">系统通知已关闭</string>
     <string name="toast_notify_test_sent">已发送测试通知</string>
-    <string name="preview_badge_dom">DOM 预览 · 非截图</string>
-    <string name="preview_badge_static">静态帧 · 抓帧失败</string>
-    <string name="preview_badge_truewindow">真窗口 · 实时</string>
+    <string name="preview_badge_dom">DOM预览</string>
+    <string name="preview_badge_static">静态帧</string>
+    <string name="preview_badge_truewindow">真窗口</string>
     <string name="toast_keepalive_on">保活已开启：所有窗口不休眠</string>
     <string name="toast_keepalive_off">保活已关闭</string>
 </resources>
