@@ -145,6 +145,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -3459,7 +3460,7 @@ public class MainActivity extends AppCompatActivity {
                     }
                     break;
                 case "MuseDownload": {
-                    MuseDownloadBridge bridge = new MuseDownloadBridge();
+                    MuseDownloadBridge bridge = new MuseDownloadBridge(accountId);
                     switch (method) {
                         case "onBegin":
                             bridge.onBegin(args.optString(0), args.optString(1),
@@ -3473,6 +3474,18 @@ public class MainActivity extends AppCompatActivity {
                             break;
                         case "onFetchFailed":
                             bridge.onFetchFailed(args.optString(0), args.optString(1));
+                            break;
+                        case "onInterceptBegin":
+                            bridge.onInterceptBegin(args.optString(0), args.optString(1),
+                                    args.optString(2), args.optString(3),
+                                    args.optString(4), args.optLong(5));
+                            break;
+                        case "onInterceptFailed":
+                            bridge.onInterceptFailed(args.optString(0), args.optString(1),
+                                    args.optString(2), args.optString(3));
+                            break;
+                        case "onLongPressImage":
+                            bridge.onLongPressImage(args.optString(0), args.optString(1));
                             break;
                         default:
                             DiagLog.log("[bridge]", "unknown method " + name + "." + method);
@@ -5272,6 +5285,10 @@ public class MainActivity extends AppCompatActivity {
         volatile String displayName;
         volatile String geckoCookieHeader;
         volatile boolean cancelled;
+        final long startedAtMs = SystemClock.uptimeMillis();
+        volatile long lastActivityAtMs = SystemClock.uptimeMillis();
+        volatile String phase = "created";
+        volatile CountDownLatch cookieLatch;
         volatile long downloadedBytes;
         volatile long totalBytes;
         volatile long lastProgressUiAt;
@@ -5301,10 +5318,12 @@ public class MainActivity extends AppCompatActivity {
         final String customTreeUri = store != null ? store.getDownloadTreeUri() : "";
         MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
                 url, contentDisposition, mimeType, null);
-        DiagLog.log("download", "[download] start acct=" + accountId
+        DiagLog.log("[download]", "stage=start acct=" + accountId
+                + " scheme=" + downloadScheme(url)
                 + " url=" + DiagLog.safeUrl(url) + " file=" + preview.fileName
                 + " mime=" + preview.mimeType + " rawMime=" + mimeType
-                + " cd=" + (contentDisposition != null && !contentDisposition.isEmpty()));
+                + " cd=" + (contentDisposition != null && !contentDisposition.isEmpty())
+                + " customDir=" + (customTreeUri != null && !customTreeUri.isEmpty()));
 
         // 1. data: URL 直接本地解码写入（优先用户配置目录，未配置走默认 MediaStore）
         if (url.regionMatches(true, 0, "data:", 0, 5)) {
@@ -5323,9 +5342,15 @@ public class MainActivity extends AppCompatActivity {
                     pending.setSourceUrl(url);
                     pending.write(payload.bytes);
                     MediaDownloadHelper.SavedMedia saved = pending.commit();
+                    DiagLog.log("[download]", "stage=saved scheme=data bytes="
+                            + payload.bytes.length + " file=" + saved.destination.fileName
+                            + " path=" + saved.destination.relativePath
+                            + " customDir=" + saved.usedCustomDir);
                     runOnUiThread(() -> showDownloadSavedBanner(saved));
                 } catch (Exception e) {
                     if (pending != null) pending.abort();
+                    DiagLog.log("[download]", "stage=fail scheme=data reason="
+                            + DiagLog.sanitize(String.valueOf(e.getMessage())));
                     Log.w("MuseDownload", "data download failed: " + e.getMessage());
                     runOnUiThread(() -> {
                         hideDownloadBannerAnimated();
@@ -5354,17 +5379,105 @@ public class MainActivity extends AppCompatActivity {
                 token, accountId, url, userAgent, referer, contentDisposition, mimeType,
                 accountCookies, accountProxy, customTreeUri, preview.fileName);
         activeWebDownloads.put(token, session);
-        if (USE_GECKO && geckoEngine != null) {
-            // 预取该账号 Gecko cookie，供原生/DM 回退（WebView CookieManager 为空）
-            geckoEngine.cookiesHeader(accountId, url,
-                    header -> session.geckoCookieHeader = header);
+        boolean isHttp = url.regionMatches(true, 0, "http://", 0, 7)
+                || url.regionMatches(true, 0, "https://", 0, 8);
+        if (USE_GECKO && geckoEngine != null && isHttp) {
+            // 预取该账号 Gecko cookie 供原生/DM 回退；latch 保证回退
+            // 前等到结果（旧版异步竞态：fetch 快失败时 header 尚空，
+            // 原生重下无 cookie 直接 401）。
+            session.cookieLatch = new CountDownLatch(1);
+            geckoEngine.cookiesHeader(accountId, url, header -> {
+                session.geckoCookieHeader = header;
+                session.cookieLatch.countDown();
+            });
         }
         showDownloadProgressBanner(token, preview.fileName, 0L, 0L);
-        if (view != null) {
+        scheduleDownloadWatchdog(session);
+        if (USE_GECKO && geckoEngine != null) {
+            // 隔离世界 download.js fetch（cookie/代理与页面一致、不受
+            // CSP 影响）；旧版页面 eval 脚本 bridge 缺失时静默 return，
+            // session 永不终结、进度卡永久挂着（Valeria 卡住症状）。
+            session.phase = "control-dispatch";
+            String dlFilename = preview.fileName;
+            geckoEngine.downloadControl(accountId, token, url, dlFilename, dispatched -> {
+                if (!dispatched && !session.cancelled
+                        && activeWebDownloads.containsKey(token)) {
+                    DiagLog.log("[download]", "stage=control-failed acct=" + accountId
+                            + " scheme=" + downloadScheme(url)
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs));
+                    if (isHttp) {
+                        fallbackNativeDownload(session);
+                    } else {
+                        failDownloadTerminal(session, "control-dropped");
+                    }
+                }
+            });
+        } else if (view != null) {
+            session.phase = "webview-fetch";
             view.evaluateJavascript(MediaDownloadHelper.buildWebFetchDownloadScript(token, url), null);
         } else {
             fallbackNativeDownload(session);
         }
+    }
+
+    private static String downloadScheme(String url) {
+        if (url == null) return "?";
+        int i = url.indexOf(':');
+        return i > 0 ? url.substring(0, i).toLowerCase(java.util.Locale.ROOT) : "?";
+    }
+
+    /** 下载看门狗：60s 无任何进展（begin/chunk/原生进度）即判卡死，
+     *  强制终态（清 session、abort 落盘、通知页面取消、收进度卡、
+     *  toast 失败），进度卡绝不永久挂着。每 15s 检查并打进度日志。 */
+    private void scheduleDownloadWatchdog(WebDownloadSession session) {
+        mainHandler.postDelayed(() -> {
+            if (session.cancelled || !activeWebDownloads.containsKey(session.token)) return;
+            long now = SystemClock.uptimeMillis();
+            long idleMs = now - session.lastActivityAtMs;
+            DiagLog.log("[download]", "stage=progress acct=" + session.accountId
+                    + " phase=" + session.phase
+                    + " bytes=" + session.downloadedBytes + "/" + session.totalBytes
+                    + " elapsedMs=" + (now - session.startedAtMs)
+                    + " idleMs=" + idleMs + " file=" + session.displayName);
+            if (idleMs >= 60000L) {
+                DiagLog.log("[download]", "stage=timeout acct=" + session.accountId
+                        + " phase=" + session.phase
+                        + " bytes=" + session.downloadedBytes + "/" + session.totalBytes
+                        + " elapsedMs=" + (now - session.startedAtMs)
+                        + " idleMs=" + idleMs + " url=" + DiagLog.safeUrl(session.url));
+                failDownloadTerminal(session, "watchdog-timeout-" + session.phase);
+                return;
+            }
+            scheduleDownloadWatchdog(session);
+        }, 15000L);
+    }
+
+    /** 下载失败终态：统一清理 + UI 收尾，任何路径不得只留进度卡。 */
+    private void failDownloadTerminal(WebDownloadSession session, String reason) {
+        if (session == null) return;
+        activeWebDownloads.remove(session.token);
+        session.cancelled = true;
+        if (USE_GECKO && geckoEngine != null) {
+            geckoEngine.notifyDownloadCancelled(session.accountId, session.token);
+        }
+        downloadExecutor.execute(() -> {
+            if (session.pending != null) {
+                session.pending.abort();
+                session.pending = null;
+            }
+        });
+        DiagLog.log("[download]", "stage=terminal-fail acct=" + session.accountId
+                + " reason=" + DiagLog.sanitize(reason)
+                + " bytes=" + session.downloadedBytes
+                + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs)
+                + " file=" + session.displayName);
+        runOnUiThread(() -> {
+            if (session.token.equals(bannerDownloadToken)) {
+                bannerDownloadToken = null;
+                hideDownloadBannerAnimated();
+            }
+            toast(getString(R.string.toast_download_failed));
+        });
     }
 
     private void notifyDownloadProgressThrottled(WebDownloadSession session, boolean force) {
@@ -5401,6 +5514,10 @@ public class MainActivity extends AppCompatActivity {
         WebDownloadSession session = activeWebDownloads.remove(token);
         if (session != null) {
             session.cancelled = true;
+            DiagLog.log("[download]", "stage=cancelled acct=" + session.accountId
+                    + " phase=" + session.phase + " bytes=" + session.downloadedBytes
+                    + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs)
+                    + " file=" + session.displayName);
             if (USE_GECKO && geckoEngine != null) {
                 geckoEngine.notifyDownloadCancelled(session.accountId, token);
             }
@@ -5524,6 +5641,89 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private final class MuseDownloadBridge {
+        private final long bridgeAccountId;
+
+        MuseDownloadBridge() {
+            this(store != null ? store.getCurrentId() : -1L);
+        }
+
+        MuseDownloadBridge(long accountId) {
+            this.bridgeAccountId = accountId;
+        }
+
+        /** download.js 点击拦截：native 尚无 session，先建 session
+         *  再走 onBegin 落盘；banner/看门狗同步挂上。 */
+        @JavascriptInterface
+        public void onInterceptBegin(String token, String url, String filename,
+                                     String contentType, String contentDisposition,
+                                     long length) {
+            if (token == null || url == null || activeWebDownloads.containsKey(token)) return;
+            long accountId = bridgeAccountId >= 0 ? bridgeAccountId
+                    : (store != null ? store.getCurrentId() : -1L);
+            String cd = (contentDisposition != null && !contentDisposition.isEmpty())
+                    ? contentDisposition : filename;
+            WebView handle = webViews != null ? webViews.get(accountId) : null;
+            String referer = handle != null ? handle.getUrl() : START_URL;
+            String accountProxy = "";
+            CookieManager accountCookies = null;
+            try {
+                accountCookies = getCookieManagerForAccount(accountId);
+                Account acct = store != null ? store.findById(accountId) : null;
+                if (acct != null && acct.proxy != null) accountProxy = acct.proxy;
+            } catch (Exception ignored) {
+            }
+            MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
+                    url, cd, contentType, null);
+            WebDownloadSession session = new WebDownloadSession(
+                    token, accountId, url, null, referer, cd, contentType,
+                    accountCookies, accountProxy,
+                    store != null ? store.getDownloadTreeUri() : "", preview.fileName);
+            session.phase = "intercept-begin";
+            activeWebDownloads.put(token, session);
+            DiagLog.log("[download]", "stage=intercept-begin acct=" + accountId
+                    + " scheme=" + downloadScheme(url) + " file=" + preview.fileName
+                    + " mime=" + preview.mimeType + " length=" + length
+                    + " url=" + DiagLog.safeUrl(url));
+            runOnUiThread(() -> showDownloadProgressBanner(token, preview.fileName, 0L, length));
+            scheduleDownloadWatchdog(session);
+            onBegin(token, contentType, cd, length);
+        }
+
+        /** 拦截 fetch 在 begin 前失败：http 建 session 原生重下兜底，
+         *  blob/data 直接失败终态（不留进度卡）。 */
+        @JavascriptInterface
+        public void onInterceptFailed(String token, String url, String filename,
+                                      String reason) {
+            DiagLog.log("[download]", "stage=intercept-fail scheme=" + downloadScheme(url)
+                    + " file=" + filename + " reason=" + DiagLog.sanitize(reason)
+                    + " url=" + DiagLog.safeUrl(url));
+            boolean isHttp = url != null && (url.regionMatches(true, 0, "http://", 0, 7)
+                    || url.regionMatches(true, 0, "https://", 0, 8));
+            if (isHttp) {
+                long accountId = bridgeAccountId >= 0 ? bridgeAccountId
+                        : (store != null ? store.getCurrentId() : -1L);
+                WebView handle = webViews != null ? webViews.get(accountId) : null;
+                handleWebDownload(handle, accountId, url, null, filename, null);
+            } else {
+                runOnUiThread(() -> toast(getString(R.string.toast_download_failed)));
+            }
+        }
+
+        /** 长按图片（download.js 隔离世界检测，Gecko 无 HitTestResult）。 */
+        @JavascriptInterface
+        public void onLongPressImage(String imageUrl, String linkUrl) {
+            long accountId = bridgeAccountId >= 0 ? bridgeAccountId
+                    : (store != null ? store.getCurrentId() : -1L);
+            DiagLog.log("[download]", "stage=longpress-menu acct=" + accountId
+                    + " scheme=" + downloadScheme(imageUrl)
+                    + " url=" + DiagLog.safeUrl(imageUrl));
+            runOnUiThread(() -> {
+                WebView handle = webViews != null ? webViews.get(accountId) : null;
+                showWebContextMenu(handle, accountId, imageUrl,
+                        linkUrl != null && !linkUrl.isEmpty() ? linkUrl : null);
+            });
+        }
+
         @JavascriptInterface
         public boolean isCancelled(String token) {
             WebDownloadSession session = activeWebDownloads.get(token);
@@ -5534,6 +5734,8 @@ public class MainActivity extends AppCompatActivity {
         public void onBegin(String token, String contentType, String contentDisposition, long length) {
             WebDownloadSession session = activeWebDownloads.get(token);
             if (session == null || session.cancelled) return;
+            session.phase = "receiving";
+            session.lastActivityAtMs = SystemClock.uptimeMillis();
             session.totalBytes = Math.max(0L, length);
             downloadExecutor.execute(() -> {
                 if (session.cancelled || !activeWebDownloads.containsKey(token)) return;
@@ -5548,20 +5750,16 @@ public class MainActivity extends AppCompatActivity {
                     session.pending = MediaDownloadHelper.openPendingDownload(
                             getApplicationContext(), dest, session.customTreeUri);
                     session.pending.setSourceUrl(session.url);
-                    DiagLog.log("download", "[download] webfetch-begin url="
-                            + DiagLog.safeUrl(session.url) + " file=" + dest.fileName
-                            + " mime=" + dest.mimeType + " length=" + length);
+                    DiagLog.log("[download]", "stage=begin acct=" + session.accountId
+                            + " scheme=" + downloadScheme(session.url)
+                            + " url=" + DiagLog.safeUrl(session.url)
+                            + " file=" + dest.fileName + " mime=" + dest.mimeType
+                            + " length=" + length
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs));
                     notifyDownloadProgressThrottled(session, true);
                 } catch (Exception e) {
-                    activeWebDownloads.remove(token);
                     Log.w("MuseDownload", "openPendingDownload failed: " + e.getMessage());
-                    runOnUiThread(() -> {
-                        if (token.equals(bannerDownloadToken)) {
-                            bannerDownloadToken = null;
-                            hideDownloadBannerAnimated();
-                        }
-                        toast(getString(R.string.toast_download_failed));
-                    });
+                    failDownloadTerminal(session, "open-pending-" + e.getMessage());
                 }
             });
         }
@@ -5571,24 +5769,23 @@ public class MainActivity extends AppCompatActivity {
             WebDownloadSession session = activeWebDownloads.get(token);
             if (session == null || session.cancelled || base64Chunk == null) return;
             downloadExecutor.execute(() -> {
-                if (session.cancelled || session.pending == null) return;
+                if (session.cancelled) return;
+                if (session.pending == null) {
+                    // begin 的 openPending 与 chunk 同单线程队列本应有序；
+                    // pending 空说明 begin 失败/被 abort，chunk 无处落盘，
+                    // 必须终态而非静默丢弃后死等 onEnd。
+                    failDownloadTerminal(session, "chunk-without-pending");
+                    return;
+                }
                 try {
                     byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
                     session.pending.write(bytes);
                     session.downloadedBytes += bytes.length;
+                    session.lastActivityAtMs = SystemClock.uptimeMillis();
                     notifyDownloadProgressThrottled(session, false);
                 } catch (Exception e) {
-                    session.pending.abort();
-                    session.pending = null;
-                    activeWebDownloads.remove(token);
                     Log.w("MuseDownload", "write chunk failed: " + e.getMessage());
-                    runOnUiThread(() -> {
-                        if (token.equals(bannerDownloadToken)) {
-                            bannerDownloadToken = null;
-                            hideDownloadBannerAnimated();
-                        }
-                        toast(getString(R.string.toast_download_failed));
-                    });
+                    failDownloadTerminal(session, "write-chunk-" + e.getMessage());
                 }
             });
         }
@@ -5605,17 +5802,33 @@ public class MainActivity extends AppCompatActivity {
                     }
                     return;
                 }
-                if (session.pending == null) return;
+                if (session.pending == null) {
+                    failDownloadTerminal(session, "end-without-pending");
+                    return;
+                }
+                session.phase = "committing";
+                session.lastActivityAtMs = SystemClock.uptimeMillis();
                 try {
                     MediaDownloadHelper.SavedMedia saved = session.pending.commit();
                     session.pending = null;
+                    DiagLog.log("[download]", "stage=saved acct=" + session.accountId
+                            + " scheme=" + downloadScheme(session.url)
+                            + " bytes=" + session.downloadedBytes
+                            + " verified=" + saved.verifiedBytes
+                            + " file=" + saved.destination.fileName
+                            + " path=" + saved.destination.relativePath
+                            + " customDir=" + saved.usedCustomDir
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs));
                     runOnUiThread(() -> showDownloadSavedBanner(saved));
                 } catch (Exception e) {
                     session.pending.abort();
                     session.pending = null;
                     Log.w("MuseDownload", "commit/verify failed: " + e.getMessage());
-                    DiagLog.log("download", "[download] commit-fail url=" + DiagLog.safeUrl(session.url)
-                            + " bytes=" + session.downloadedBytes + " error=" + e.getMessage());
+                    DiagLog.log("[download]", "stage=fail reason=commit url="
+                            + DiagLog.safeUrl(session.url)
+                            + " bytes=" + session.downloadedBytes
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs)
+                            + " error=" + DiagLog.sanitize(String.valueOf(e.getMessage())));
                     runOnUiThread(() -> {
                         if (token.equals(bannerDownloadToken)) {
                             bannerDownloadToken = null;
@@ -5646,19 +5859,19 @@ public class MainActivity extends AppCompatActivity {
                 if (session.url.regionMatches(true, 0, "http://", 0, 7)
                         || session.url.regionMatches(true, 0, "https://", 0, 8)) {
                     Log.i("MuseDownload", "web fetch failed (" + reason + "), fallback to native HTTP");
+                    DiagLog.log("[download]", "stage=fetch-fail-fallback-native acct="
+                            + session.accountId + " reason=" + DiagLog.sanitize(reason)
+                            + " bytes=" + session.downloadedBytes
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs));
                     fallbackNativeDownload(session);
                 } else {
-                    activeWebDownloads.remove(token);
                     Log.w("MuseDownload", "blob fetch failed: " + reason);
-                    DiagLog.log("download", "[download] blob-fail url=" + DiagLog.safeUrl(session.url)
-                            + " reason=" + reason);
-                    runOnUiThread(() -> {
-                        if (token.equals(bannerDownloadToken)) {
-                            bannerDownloadToken = null;
-                            hideDownloadBannerAnimated();
-                        }
-                        toast(getString(R.string.toast_download_failed));
-                    });
+                    DiagLog.log("[download]", "stage=fail scheme=" + downloadScheme(session.url)
+                            + " url=" + DiagLog.safeUrl(session.url)
+                            + " bytes=" + session.downloadedBytes
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs)
+                            + " reason=" + DiagLog.sanitize(reason));
+                    failDownloadTerminal(session, "fetch-" + reason);
                 }
             });
         }
@@ -5666,11 +5879,31 @@ public class MainActivity extends AppCompatActivity {
 
     /** 兜底路径：先原生带代理+Cookie 流式写入 MediaStore，失败再回退系统 DownloadManager（公共 Download/Muse/） */
     private void fallbackNativeDownload(WebDownloadSession session) {
+        session.phase = "native-fallback";
+        session.lastActivityAtMs = SystemClock.uptimeMillis();
         downloadExecutor.execute(() -> {
             if (session.cancelled) {
                 activeWebDownloads.remove(session.token);
                 return;
             }
+            // 等 Gecko cookie 预取结果（最多 3s），避免无 cookie 401；
+            // 等待期间刷新活性，看门狗不误杀。
+            if (session.cookieLatch != null
+                    && (session.geckoCookieHeader == null
+                    || session.geckoCookieHeader.isEmpty())) {
+                try {
+                    session.cookieLatch.await(3L, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                session.lastActivityAtMs = SystemClock.uptimeMillis();
+            }
+            DiagLog.log("[download]", "stage=native-start acct=" + session.accountId
+                    + " cookieSrc=" + (session.geckoCookieHeader != null
+                    && !session.geckoCookieHeader.isEmpty() ? "gecko" : "none")
+                    + " proxy=" + (session.proxy != null && !session.proxy.isEmpty())
+                    + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs)
+                    + " url=" + DiagLog.safeUrl(session.url));
             session.downloadedBytes = 0L;
             session.totalBytes = 0L;
             try {
@@ -5689,6 +5922,7 @@ public class MainActivity extends AppCompatActivity {
                             public void onProgress(long downloadedBytes, long totalBytes) {
                                 session.downloadedBytes = downloadedBytes;
                                 session.totalBytes = Math.max(0L, totalBytes);
+                                session.lastActivityAtMs = SystemClock.uptimeMillis();
                                 notifyDownloadProgressThrottled(session, downloadedBytes == 0L);
                             }
 
@@ -5698,9 +5932,13 @@ public class MainActivity extends AppCompatActivity {
                             }
                         },
                         session.geckoCookieHeader);
-                DiagLog.log("[download-gecko]", "native fallback acct=" + session.accountId
-                        + " cookieSrc=" + (session.geckoCookieHeader != null
-                        && !session.geckoCookieHeader.isEmpty() ? "gecko" : "webview-empty"));
+                DiagLog.log("[download]", "stage=saved via=native acct=" + session.accountId
+                        + " bytes=" + session.downloadedBytes
+                        + " verified=" + saved.verifiedBytes
+                        + " file=" + saved.destination.fileName
+                        + " path=" + saved.destination.relativePath
+                        + " customDir=" + saved.usedCustomDir
+                        + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs));
                 activeWebDownloads.remove(session.token);
                 runOnUiThread(() -> showDownloadSavedBanner(saved));
                 return;
@@ -5709,6 +5947,11 @@ public class MainActivity extends AppCompatActivity {
                 return;
             } catch (Exception nativeErr) {
                 Log.w("MuseDownload", "native HTTP fallback failed: " + nativeErr.getMessage());
+                DiagLog.log("[download]", "stage=native-fail acct=" + session.accountId
+                        + " bytes=" + session.downloadedBytes
+                        + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs)
+                        + " reason=" + DiagLog.sanitize(String.valueOf(nativeErr.getMessage()))
+                        + " next=download-manager");
             }
 
             activeWebDownloads.remove(session.token);
@@ -5751,7 +5994,7 @@ public class MainActivity extends AppCompatActivity {
             }
             DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
             long dmId = dm.enqueue(req);
-            DiagLog.log("download", "[download] downloadmanager-enqueue id=" + dmId
+            DiagLog.log("[download]", "stage=downloadmanager-enqueue id=" + dmId
                     + " url=" + DiagLog.safeUrl(session.url) + " file=" + dest.fileName
                     + " mime=" + dest.mimeType + " verify=none-system-managed");
             toast(getString(R.string.toast_download_fallback_dm, dest.fileName));
@@ -6078,7 +6321,7 @@ public class MainActivity extends AppCompatActivity {
             rows.add(makeSheetActionRow(tc, R.drawable.ic_download, blue,
                     getString(R.string.sheet_action_save_image), textColor, true, v -> {
                         dialog.dismiss();
-                        String ua = view.getSettings() != null ? view.getSettings().getUserAgentString() : null;
+                        String ua = view != null && view.getSettings() != null ? view.getSettings().getUserAgentString() : null;
                         handleWebDownload(view, accountId, imageUrl, ua, null, "image/*");
                     }));
             rows.add(makeSheetActionRow(tc, R.drawable.ic_copy, iconColor,
