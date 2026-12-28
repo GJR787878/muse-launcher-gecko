@@ -478,6 +478,7 @@
         if (prev && prev.pendingTimer) clearTimeout(prev.pendingTimer);
         dlIntents[tabId] = {
           id: String(msg.intentId || ""), at: Date.now(),
+          windowMs: msg.windowMs || 15000, reqLogged: 0,
           strong: !!msg.strong,
           frameId: sender && typeof sender.frameId === "number" ? sender.frameId : 0,
           claimedBy: "", pendingTimer: null, pending: null
@@ -517,12 +518,23 @@
           else if (n === "content-type") ct = h.value || "";
           else if (n === "content-length") cl = parseInt(h.value || "-1", 10);
         });
-        var kind = dlCandidateKind(cd, ct);
-        if (!kind) return;
         var tabId = details.tabId;
         var rec = tabId >= 0 ? dlIntents[tabId] : null;
         var ageMs = rec ? Date.now() - rec.at : -1;
-        var inWindow = !!rec && ageMs <= 15000;
+        var inWindow = !!rec && ageMs <= (rec.windowMs || 15000);
+        // 意图窗内全量记录 fetch/XHR（限 60 条/窗）：判断文件是
+        // 否经 HTTP 到达，还是 WS 传输后走 save picker/share/blob。
+        if (inWindow && rec.reqLogged < 60) {
+          rec.reqLogged++;
+          diag("download", "[download] stage=intent-request method=" + details.method +
+            " status=" + details.statusCode + " type=" + details.type +
+            " mime=" + (ct || "-") + " length=" + cl +
+            " cd=" + (cd ? "yes" : "no") +
+            " intentAgeMs=" + ageMs + " strong=" + rec.strong +
+            " url=" + safeUrl(details.url));
+        }
+        var kind = dlCandidateKind(cd, ct);
+        if (!kind) return;
         var decision = "log-only";
         if (!inWindow) decision = "no-intent-window";
         else if (rec.claimedBy) decision = "claimed-by-" + rec.claimedBy;
