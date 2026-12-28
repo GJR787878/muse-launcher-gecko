@@ -1065,32 +1065,7 @@
           ' top=' + (window === window.top));
       }
     }
-    // gecko38: WebSocket rx 计数（下载文件经 noise WS 帧传输，
-    // 强意图后以 rx 增量算真实百分比）。只计数不改行为。
-    install('websocket-rx',
-      function () { return pw.WebSocket; },
-      function (OrigWS) {
-        var Wrapped = function (url, protocols) {
-          var ws = protocols ? new OrigWS(url, protocols) : new OrigWS(url);
-          try {
-            ws.addEventListener('message', function (ev) {
-              var n = 0;
-              if (typeof ev.data === 'string') n = ev.data.length;
-              else if (ev.data && ev.data.byteLength) n = ev.data.byteLength;
-              else if (ev.data && ev.data.size) n = ev.data.size;
-              wsRxBytes += n;
-            });
-          } catch (e) {}
-          return ws;
-        };
-        Wrapped.prototype = OrigWS.prototype;
-        ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (k) {
-          try { Wrapped[k] = OrigWS[k]; } catch (e) {}
-        });
-        return Wrapped;
-      },
-      function (exported) { pw.WebSocket = exported; },
-      function () { return pw.WebSocket; });
+    // gecko39: websocket-rx hook removed (Xray length crash)
     // gecko34-diag: 页面错误捕获（wrappedJSObject+exportFunction 绕 CSP，
     // 与已生效 download hook 同法）。只记首行脱敏摘要，限 30 条/分钟。
     if (hookState['page-error'] !== 'ok') {
