@@ -61,7 +61,7 @@
   var isoCancelled = {};
   window.__museCancelDownload = function (token) { isoCancelled[token] = true; };
   window.MuseDownload = isoBridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed",
-    "onInterceptBegin", "onInterceptFailed", "onLongPressImage"]);
+    "onInterceptStart", "onInterceptBegin", "onInterceptFailed", "onLongPressImage"]);
   window.MuseDownload.isCancelled = function (token) { return !!isoCancelled[token]; };
 
   // ---- 页面世界脚本：hook + eval 执行器 ----
@@ -330,6 +330,53 @@
       }).observe(document.documentElement || document, { childList: true, subtree: true });
     } catch (e) {}
 
+    // 下载意图 hook：window.open(文件/blob) 与程序化 a.click()
+    // （按钮 JS 触发下载常见路径，隔离世界 click 监听可能错过
+    // 未挂 DOM 的临时 a）。命中下载特征才转隔离世界接管，
+    // 普通导航/弹窗原样放行。
+    try {
+      var DL_EXT = /\.(apk|zip|rar|7z|tar|gz|pdf|docx?|xlsx?|pptx?|csv|txt|md|json|mp3|mp4|mov|mkv|png|jpe?g|gif|webp|svg|epub|dmg|exe|msi|iso|bin)(\?|#|$)/i;
+      var dlReason = function (u, hasDl) {
+        var s = String(u || "");
+        if (/^(blob|data):/i.test(s)) return s.slice(0, 4).toLowerCase();
+        if (!/^https?:/i.test(s)) return "";
+        if (hasDl) return "download-attr";
+        try {
+          var x = new URL(s, location.href);
+          if (DL_EXT.test(x.pathname)) return "file-ext";
+          if (/\/download(\/|$)/i.test(x.pathname)) return "download-path";
+        } catch (e) {}
+        return "";
+      };
+      var dlIntent = function (u, filename, via) {
+        window.postMessage({ __muse: nonce, type: "download-intent",
+          url: String(u), filename: filename || "", via: via }, "*");
+      };
+      var origOpen = window.open;
+      window.open = function (u, target, features) {
+        var reason = u ? dlReason(u, false) : "";
+        if (reason) {
+          emit("download", "[download] stage=click-hit reason=window-open-" + reason +
+            " top=" + (window === window.top) + " url=" + safe(u));
+          dlIntent(new URL(String(u), location.href).href, "", "window-open-" + reason);
+          return null;
+        }
+        return origOpen.apply(window, arguments);
+      };
+      var origAnchorClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () {
+        var href = this.href || "";
+        var reason = dlReason(href, this.hasAttribute && this.hasAttribute("download"));
+        if (reason && !this.isConnected) {
+          emit("download", "[download] stage=click-hit reason=anchor-click-" + reason +
+            " top=" + (window === window.top) + " url=" + safe(href));
+          dlIntent(href, this.getAttribute("download") || "", "anchor-click-" + reason);
+          return;
+        }
+        return origAnchorClick.apply(this, arguments);
+      };
+    } catch (e) { emit("download", "[download] stage=fail reason=page-hook " + e.message); }
+
     // 原 JavascriptInterface 桥 shim：页面脚本原样调用，事件经 postMessage 回 native
     function bridge(name, methods) {
       var obj = {};
@@ -415,6 +462,13 @@
     }
     else if (d.type === "bridge") {
       send({ type: "bridge", name: d.name, method: d.method, args: d.args, url: safeUrl(location.href) });
+    }
+    else if (d.type === "download-intent") {
+      var dlm = window.__museDownloadModule;
+      diag("download", "[download] stage=intent via=" + (d.via || "?") +
+        " module=" + (dlm ? dlm.version : "MISSING") +
+        " top=" + (window === window.top) + " url=" + safeUrl(d.url));
+      if (dlm && dlm.runIntercept) dlm.runIntercept(d.url, d.filename, d.via);
     }
     else if (d.type === "eval-result") {
       send({ type: "eval-result", id: d.id, result: d.result, kind: d.kind, error: d.error, url: safeUrl(location.href) });
