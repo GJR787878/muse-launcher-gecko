@@ -783,9 +783,8 @@ public final class GeckoEngine {
             evalViaPort(port, script, callback);
             return;
         }
-        // 顶层 frame content port 尚未 hello 注册（页面加载中/SPA 跳转后
-        // 新文档 content script 重连）：重试约 6s，仍无才丢弃并留日志。
-        if (attempt >= 5) {
+        // gecko39: 缓存等待 port 连上顺序重试约 18s，超时丢弃记日志。
+        if (attempt >= 15) {
             DiagLog.log("[gecko]", "eval dropped (no top port) acct=" + accountId
                     + " script=" + DiagLog.sanitize(script.substring(0, Math.min(80, script.length()))));
             if (callback != null) callback.onReceiveValue("null");
@@ -866,7 +865,7 @@ public final class GeckoEngine {
             // 绝不因失败变直连（IP 泄漏）。port=0 才是用户直连。
             msg.put("enabled", port != 0);
             msg.put("host", "127.0.0.1");
-            msg.put("port", port > 0 ? port : 9);
+            msg.put("port", port > 0 ? port : (port < 0 ? 9 : 0));
             msg.put("accountId", accountId);
             lastProxyMessage = msg;
             sendBackground(msg);
