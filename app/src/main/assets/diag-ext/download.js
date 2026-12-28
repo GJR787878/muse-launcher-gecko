@@ -25,7 +25,7 @@
 // createObjectURL/anchor-click/window-open/trigger/begin/end/fail。
 (function () {
   'use strict';
-  var VERSION = '2.6';
+  var VERSION = '2.7'; // gecko38 WS 真实百分比+下载降载
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
   var CHUNK = 1048576; // gecko36: 1MB 块减少桥往返
@@ -242,6 +242,48 @@
       }, ms);
     });
   }
+  // gecko38: noise WS rx 累计（页面世界 hook 计数，见 installPageHooks）
+  var wsRxBytes = 0;
+  var intentProgressTimer = null;
+  function parseSizeText(el) {
+    // 附件卡片附近找文件大小文本（115 MB / 1.2 GB / 512 KB）
+    var node = el, depth = 0;
+    while (node && depth < 7) {
+      var txt = '';
+      try { txt = node.textContent || ''; } catch (e) {}
+      if (txt.length < 4000) {
+        var m = /(\d+(?:\.\d+)?)\s*(GB|MB|KB|GiB|MiB|KiB)\b/i.exec(txt);
+        if (m) {
+          var mult = { kb: 1e3, mb: 1e6, gb: 1e9, kib: 1024, mib: 1048576, gib: 1073741824 };
+          return Math.round(parseFloat(m[1]) * mult[m[2].toLowerCase()]);
+        }
+      }
+      node = node.parentElement; depth++;
+    }
+    return 0;
+  }
+  function stopIntentProgress() {
+    if (intentProgressTimer) { clearInterval(intentProgressTimer); intentProgressTimer = null; }
+    // 写盘阶段继续降载，终态后自动恢复（兜底 120s 清标志）
+    setTimeout(function () { try { window.__museDownloadActive = false; } catch (e) {} }, 120000);
+    try { window.__museDownloadActive = false; } catch (e) {}
+  }
+  function startIntentProgress(it, baseline, total) {
+    stopIntentProgress();
+    try { window.__museDownloadActive = true; } catch (e) {} // 降载标志
+    var lastSent = -1;
+    intentProgressTimer = setInterval(function () {
+      if (!intent || intent.id !== it.id || intent.claimedBy ||
+          intentAgeMs() > STRONG_INTENT_WINDOW_MS) { stopIntentProgress(); return; }
+      var transferred = Math.max(0, wsRxBytes - baseline);
+      if (transferred === lastSent) return;
+      lastSent = transferred;
+      var b = bridge();
+      if (b && typeof b.onIntentProgress === 'function') {
+        try { b.onIntentProgress(it.id, transferred, total); } catch (e) {}
+      }
+    }, 500);
+  }
   function openIntent(strong, text, filename, via, btnEl) {
     intent = {
       id: newToken('intent'), at: Date.now(), strong: !!strong,
@@ -260,13 +302,18 @@
     if (intent.strong) scheduleDomDiff(intent.id, btnEl || null);
     // 强意图立即弹「准备下载 0%」横幅，不再无声无息等命中
     if (intent.strong) {
+      var totalBytes = parseSizeText(btnEl || null);
+      intent.totalBytes = totalBytes;
+      dlog('stage=intent-progress-start id=' + intent.id +
+        ' total=' + totalBytes + ' wsBaseline=' + wsRxBytes);
       var b = bridge();
       if (b && typeof b.onIntentStart === 'function') {
-        try { b.onIntentStart(intent.id, intent.filename || ''); }
+        try { b.onIntentStart(intent.id, intent.filename || '', totalBytes); }
         catch (e) { dlog('stage=fail reason=intent-banner ' + (e && e.message)); }
       } else {
         dlog('stage=fail reason=intent-banner-bridge-missing');
       }
+      startIntentProgress(intent, wsRxBytes, totalBytes);
     }
     return intent;
   }
@@ -275,6 +322,7 @@
   function claimIntent(via) {
     if (!intentActive()) return null;
     intent.claimedBy = via;
+    if (intentProgressTimer) { clearInterval(intentProgressTimer); intentProgressTimer = null; }
     dlog('stage=intent-claimed id=' + intent.id + ' via=' + via +
       ' ageMs=' + intentAgeMs());
     notifyBackground({ type: 'download-intent-claim', intentId: intent.id, via: via });
@@ -1017,6 +1065,32 @@
           ' top=' + (window === window.top));
       }
     }
+    // gecko38: WebSocket rx 计数（下载文件经 noise WS 帧传输，
+    // 强意图后以 rx 增量算真实百分比）。只计数不改行为。
+    install('websocket-rx',
+      function () { return pw.WebSocket; },
+      function (OrigWS) {
+        var Wrapped = function (url, protocols) {
+          var ws = protocols ? new OrigWS(url, protocols) : new OrigWS(url);
+          try {
+            ws.addEventListener('message', function (ev) {
+              var n = 0;
+              if (typeof ev.data === 'string') n = ev.data.length;
+              else if (ev.data && ev.data.byteLength) n = ev.data.byteLength;
+              else if (ev.data && ev.data.size) n = ev.data.size;
+              wsRxBytes += n;
+            });
+          } catch (e) {}
+          return ws;
+        };
+        Wrapped.prototype = OrigWS.prototype;
+        ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (k) {
+          try { Wrapped[k] = OrigWS[k]; } catch (e) {}
+        });
+        return Wrapped;
+      },
+      function (exported) { pw.WebSocket = exported; },
+      function () { return pw.WebSocket; });
     // gecko34-diag: 页面错误捕获（wrappedJSObject+exportFunction 绕 CSP，
     // 与已生效 download hook 同法）。只记首行脱敏摘要，限 30 条/分钟。
     if (hookState['page-error'] !== 'ok') {
