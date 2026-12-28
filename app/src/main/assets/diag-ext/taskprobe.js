@@ -351,6 +351,7 @@
   }
 
   function poll() {
+    if (window.__museDownloadActive) return; // gecko38 下载降载
     if (!running || !taskActive) return;
     var now = Date.now();
     var href = window.location ? window.location.href : '';
