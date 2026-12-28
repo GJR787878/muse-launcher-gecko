@@ -466,6 +466,16 @@ public final class MediaDownloadHelper {
                 String val = percentDecodeUtf8(stripQuotes(mPlain.group(1).trim()));
                 if (!val.isEmpty()) return val;
             }
+            // Gecko downloads.onCreated / a[download] 传的是裸文件名或
+            // 绝对路径（非 Content-Disposition），旧版解析不出退化成
+            // 时间戳名。无 '=' 且带扩展名时取 basename。
+            String cand = contentDisposition.trim();
+            if (!cand.contains("=") && !cand.contains(";") && cand.length() < 512
+                    && cand.contains(".")) {
+                int slash = Math.max(cand.lastIndexOf('/'), cand.lastIndexOf('\\'));
+                String base = slash >= 0 ? cand.substring(slash + 1) : cand;
+                if (!base.isEmpty()) return percentDecodeUtf8(base);
+            }
         }
         return extractUrlPathName(url);
     }
