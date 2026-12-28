@@ -115,7 +115,7 @@ public class TaskBoardStoreTest {
         assertEquals("https://muse.ai/chat/abc", direct.url);
         assertEquals("", direct.title);
         assertEquals("需要点击始终允许", direct.summary);
-        assertEquals("idle-review", direct.source);
+        assertEquals("", direct.source);
 
         TaskBoardStore.ParsedTaskEvent nested = TaskBoardStore.parseEventJson(
                 "\"{\\\"__museTask\\\":true,\\\"type\\\":\\\"started\\\",\\\"url\\\":\\\"https://muse.ai/\\\",\\\"title\\\":\\\"你好\\\"}\"");
@@ -146,7 +146,7 @@ public class TaskBoardStoreTest {
     }
 
     @Test
-    public void accountsStore_taskBoardToggle_defaultsFalseAndPersists() {
+    public void accountsStore_taskBoardToggle_defaultsTrueAndPersists() {
         Map<String, Object> backing = new HashMap<>();
         KeyValueStore kv = new KeyValueStore() {
             @Override public String getString(String k, String d) { Object v = backing.get(k); return v instanceof String ? (String) v : d; }
@@ -159,7 +159,7 @@ public class TaskBoardStoreTest {
         };
 
         AccountsStore s1 = new AccountsStore(kv);
-        assertFalse(s1.isTaskBoardEnabled());
+        assertTrue(s1.isTaskBoardEnabled());
         s1.setTaskBoardEnabled(true);
         assertTrue(s1.isTaskBoardEnabled());
 
