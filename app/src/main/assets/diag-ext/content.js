@@ -608,6 +608,18 @@
         }
         send({ type: "taskprobe-ack", action: msg.action,
           running: !!(tp && tp.isRunning()), url: safeUrl(location.href) });
+      } else if (msg.type === "profilesync-control") {
+        var ps = window.__museProfileSync;
+        diag("profilesync", "[profilesync] stage=recv control-received" +
+          " module=" + (ps ? ps.version : "MISSING") +
+          " top=" + (window === window.top));
+        try {
+          if (!ps) throw new Error("profilesync.js not loaded");
+          ps.run(msg.source || "native");
+        } catch (e) {
+          diag("profilesync", "[profilesync] stage=fail control-FAILED " + e.message);
+        }
+        send({ type: "profilesync-ack", url: safeUrl(location.href) });
       } else if (msg.type === "eval" || msg.type === "autoapprove" || msg.type === "probe") {
         if (evalMode === "isolated" || !hookInstalled) {
           if (evalMode !== "isolated") {
@@ -732,11 +744,13 @@
     hookInstalled: hookInstalled, autoapproveModule: !!(window.__museAutoApprove),
     quotaModule: !!(window.__museQuotaProbe),
     taskprobeModule: !!(window.__museTaskProbe),
+    profilesyncModule: !!(window.__museProfileSync),
     readyState: document.readyState });
   diag("chain", "content-loaded url=" + safeUrl(location.href) + " top=" + (window === window.top) +
     " readyState=" + document.readyState + " hookInstalled=" + hookInstalled +
     " autoapproveModule=" + (window.__museAutoApprove ? window.__museAutoApprove.version : "MISSING") +
     " quotaModule=" + (window.__museQuotaProbe ? window.__museQuotaProbe.version : "MISSING") +
     " taskprobeModule=" + (window.__museTaskProbe ? window.__museTaskProbe.version : "MISSING") +
+    " profilesyncModule=" + (window.__museProfileSync ? window.__museProfileSync.version : "MISSING") +
     " port=" + !!port);
 })();
