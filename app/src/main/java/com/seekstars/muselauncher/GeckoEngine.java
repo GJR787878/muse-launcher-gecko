@@ -958,6 +958,23 @@ public final class GeckoEngine {
                 + JSONObject.quote(token) + ")", null);
     }
 
+    /** gecko35: chunk 已落盘 ack 回隔离世界，JS 背压窗口据此放行
+     *  下一块（大文件 blob 不再瞬间灌满 earlyChunks 溢出）。 */
+    public void notifyDownloadAck(long accountId, String token, long writtenBytes) {
+        if (token == null) return;
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        if (port == null) return;
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "download-ack-chunk");
+            msg.put("token", token);
+            msg.put("bytes", writtenBytes);
+            port.postMessage(msg);
+        } catch (Exception ignored) {
+        }
+    }
+
     /** 下载 fetch 下发到隔离世界 download.js（cookie/代理与页面一致，
      *  不受 CSP 影响）。port 未就绪重试；最终失败回调 dispatched=false，
      *  宿主走原生重下/报错终态，绝不让进度卡永久挂着。 */
