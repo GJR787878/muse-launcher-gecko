@@ -606,6 +606,13 @@ public final class GeckoEngine {
             taskProbeControl(accountId, "stop", callback);
             return;
         }
+        // 头像同步同样不再走页面 eval：原提取脚本依赖页面 MusePool，
+        // CSP 拦注入时静默失效。拦截后改下发 profilesync-control，
+        // 由 profilesync.js 在隔离世界提取并经隔离桥回传。
+        if (script.contains("findCompanionMedia")) {
+            profileSyncControl(accountId, "eval-intercept", callback);
+            return;
+        }
         evalRetry(accountId, script, callback, 0);
     }
 
@@ -723,6 +730,43 @@ public final class GeckoEngine {
         }
         mainHandler.postDelayed(
                 () -> taskProbeControlRetry(accountId, action, callback, attempt + 1), 1200L);
+    }
+
+    /** 头像+名称同步：下发 profilesync-control 到目标账号顶层 content port，
+     *  profilesync.js 隔离世界提取后经 MusePool.onProfileSync 回传。 */
+    public void profileSyncControl(long accountId, @NonNull String source,
+                                   @Nullable ValueCallback<String> callback) {
+        profileSyncControlRetry(accountId, source, callback, 0);
+    }
+
+    private void profileSyncControlRetry(long accountId, @NonNull String source,
+                                         @Nullable ValueCallback<String> callback, int attempt) {
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        if (port != null) {
+            try {
+                JSONObject msg = new JSONObject();
+                msg.put("type", "profilesync-control");
+                msg.put("accountId", accountId);
+                msg.put("source", source);
+                port.postMessage(msg);
+                DiagLog.log("[profilesync]", "stage=send control-dispatched acct=" + accountId
+                        + " source=" + source + " attempt=" + attempt);
+            } catch (Exception e) {
+                DiagLog.log("[profilesync]", "stage=fail control-dispatch acct=" + accountId
+                        + " " + e.getClass().getSimpleName());
+            }
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
+        if (attempt >= 8) {
+            DiagLog.log("[profilesync]", "stage=fail control-dropped (no top port) acct="
+                    + accountId + " hasSession=" + (s != null));
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
+        mainHandler.postDelayed(
+                () -> profileSyncControlRetry(accountId, source, callback, attempt + 1), 1200L);
     }
 
     private void evalRetry(long accountId, @NonNull String script,
@@ -1089,6 +1133,7 @@ public final class GeckoEngine {
                         : "briefing".equals(kind) ? "[briefing]"
                         : "taskboard".equals(kind) ? "[taskboard]"
                         : "quota".equals(kind) ? "[quota]"
+                        : "profilesync".equals(kind) ? "[profilesync]"
                         : "chain".equals(kind) ? "[chain]" : "[gecko-js]";
                 DiagLog.log(tag, "acct=" + accountId + " " + text);
                 break;
