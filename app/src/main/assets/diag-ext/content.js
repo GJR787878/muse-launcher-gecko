@@ -83,7 +83,7 @@
       obj[m] = function () {
         var args = Array.prototype.slice.call(arguments);
         if (name === "MuseTask") diag("taskboard", "[taskboard] stage=bridge MuseTask." + m + " len=" + String(args[0] || "").length);
-        else if (m !== "onChunk" && m !== "onMediaChunk") diag("bridge", name + "." + m + " (isolated)");
+        else if (m !== "onChunk" && m !== "onMediaChunk" && m !== "onProfileDom" && m !== "onProfileVideo") diag("bridge", name + "." + m + " (isolated)");
         sendBridge(name, m, args);
       };
     });
@@ -94,7 +94,7 @@
   window.MuseFuelNative = isoBridge("MuseFuelNative", ["onFuelEvent"]);
   window.MusePool = isoBridge("MusePool", ["onPoolEvent", "onMediaBegin", "onMediaChunk",
     "onMediaEnd", "onHandoffStreamConsumed", "onHandoffRevealReady", "onProfileSync",
-    "onStandaloneQuota"]);
+    "onStandaloneQuota", "onProfileDom", "onProfileVideo"]);
   var isoCancelled = {};
   window.__museCancelDownload = function (token) { isoCancelled[token] = true; };
   window.MuseDownload = isoBridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed",
@@ -437,7 +437,7 @@
       methods.forEach(function (m) {
         obj[m] = function () {
           var args = Array.prototype.slice.call(arguments);
-          if (m !== "onChunk" && m !== "onMediaChunk") emit("bridge", name + "." + m);
+          if (m !== "onChunk" && m !== "onMediaChunk" && m !== "onProfileDom" && m !== "onProfileVideo") emit("bridge", name + "." + m);
           window.postMessage({ __muse: nonce, type: "bridge", name: name, method: m, args: args }, "*");
         };
       });
@@ -448,7 +448,7 @@
     window.MuseFuelNative = bridge("MuseFuelNative", ["onFuelEvent"]);
     window.MusePool = bridge("MusePool", ["onPoolEvent", "onMediaBegin", "onMediaChunk",
       "onMediaEnd", "onHandoffStreamConsumed", "onHandoffRevealReady", "onProfileSync",
-      "onStandaloneQuota"]);
+      "onStandaloneQuota", "onProfileDom", "onProfileVideo"]);
     var cancelledDownloads = {};
     window.__museCancelDownload = function (token) { cancelledDownloads[token] = true; };
     window.MuseDownload = bridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed",
@@ -494,6 +494,33 @@
       }
     });
 
+    // 页面主世界读取头像 Blob（隔离世界直接 fetch blob: 可能因 principal 受限）。
+    window.addEventListener("message", function (ev) {
+      var d = ev.data;
+      if (!d || d.__muse !== nonce || d.type !== "fetch-video") return;
+      var id = d.id, url = String(d.url || "");
+      function reply(ok, extra) {
+        var msg = { __muse: nonce, type: "fetch-video-result", id: id, ok: ok };
+        if (extra) { for (var k in extra) msg[k] = extra[k]; }
+        try { window.postMessage(msg, "*"); } catch (e) {}
+      }
+      fetch(url, { credentials: "include" }).then(function (r) {
+        if (!r || !r.ok) throw new Error("http-" + (r && r.status));
+        return r.blob();
+      }).then(function (b) {
+        if (!b || !b.size) throw new Error("empty-blob");
+        if (b.size > 8 * 1024 * 1024) throw new Error("too-large-" + b.size);
+        var fr = new FileReader();
+        fr.onloadend = function () {
+          var du = String(fr.result || "");
+          if (!du) { reply(false, { error: "read-empty" }); return; }
+          reply(true, { dataUrl: du, mime: String(b.type || ""), size: b.size });
+        };
+        fr.onerror = function () { reply(false, { error: "read-failed" }); };
+        fr.readAsDataURL(b);
+      }).catch(function (e) { reply(false, { error: String(e && e.message || e) }); });
+    });
+
     emit("hook", "installed url=" + safe(location.href) + " top=" + (window === window.top));
   }
 
@@ -525,6 +552,28 @@
   // 页面 -> native（diag / eval-result）
   var wsRxTotal = 0; // gecko40: 页面世界 ws-stat 的 rx 累计，供下载意图进度用
   window.__museWsRxBytes = function () { return wsRxTotal; };
+  var pageVideoFetchSeq = 0;
+  var pageVideoFetchPending = {};
+  window.__museFetchVideoDataUrl = function (url) {
+    return new Promise(function (resolve, reject) {
+      var id = "pvf-" + (++pageVideoFetchSeq) + "-" + Date.now();
+      pageVideoFetchPending[id] = { resolve: resolve, reject: reject };
+      try {
+        window.postMessage({ __muse: NONCE, type: "fetch-video", id: id,
+          url: String(url || "") }, "*");
+      } catch (e) {
+        delete pageVideoFetchPending[id];
+        reject(e);
+        return;
+      }
+      setTimeout(function () {
+        if (pageVideoFetchPending[id]) {
+          delete pageVideoFetchPending[id];
+          reject(new Error("page-fetch-timeout"));
+        }
+      }, 7000);
+    });
+  };
   window.addEventListener("message", function (ev) {
     if (ev.source !== window) return;
     var d = ev.data;
@@ -549,6 +598,14 @@
         " module=" + (dlm ? dlm.version : "MISSING") +
         " top=" + (window === window.top) + " url=" + safeUrl(d.url));
       if (dlm && dlm.runIntercept) dlm.runIntercept(d.url, d.filename, d.via);
+    }
+    else if (d.type === "fetch-video-result") {
+      var pv = pageVideoFetchPending[d.id];
+      if (pv) {
+        delete pageVideoFetchPending[d.id];
+        if (d.ok) pv.resolve(String(d.dataUrl || ""));
+        else pv.reject(new Error(String(d.error || "page-fetch-failed")));
+      }
     }
     else if (d.type === "eval-result") {
       send({ type: "eval-result", id: d.id, result: d.result, kind: d.kind, error: d.error, url: safeUrl(location.href) });

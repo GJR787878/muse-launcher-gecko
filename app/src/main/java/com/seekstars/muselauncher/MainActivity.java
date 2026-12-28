@@ -22,6 +22,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
+import android.media.MediaMetadataRetriever;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -187,6 +188,369 @@ public class MainActivity extends AppCompatActivity {
     private long backgroundedAtMs;
     private String lastLoadedCurrentProxy = "";
     private long pendingProfileSyncAccountId = -1L;
+    private final Map<Long, ProfileDomAccum> profileDomAccums = new HashMap<>();
+    private final Map<Long, ProfileVideoAccum> profileVideoAccums = new HashMap<>();
+    private final Map<Long, String> pendingAvatarRects = new ConcurrentHashMap<>();
+
+    private static final class ProfileDomChunkSet {
+        String[] chunks;
+        int got;
+        int total = -1;
+
+        void reset() {
+            chunks = null;
+            got = 0;
+            total = -1;
+        }
+
+        boolean add(int seq, int total, String chunk) {
+            if (seq < 0 || total <= 0 || seq >= total) return false;
+            if (chunks == null || this.total != total) {
+                chunks = new String[total];
+                got = 0;
+                this.total = total;
+            }
+            if (chunks[seq] == null) got++;
+            chunks[seq] = chunk == null ? "" : chunk;
+            return got >= total;
+        }
+
+        boolean isComplete() { return total > 0 && got >= total; }
+
+        String join() {
+            if (chunks == null) return "";
+            StringBuilder sb = new StringBuilder();
+            for (String c : chunks) if (c != null) sb.append(c);
+            return sb.toString();
+        }
+    }
+
+    private static final class ProfileDomAccum {
+        String dumpId = "";
+        final ProfileDomChunkSet meta = new ProfileDomChunkSet();
+        final ProfileDomChunkSet html = new ProfileDomChunkSet();
+
+        void ensure(String id) {
+            if (!id.equals(dumpId)) {
+                dumpId = id;
+                meta.reset();
+                html.reset();
+            }
+        }
+    }
+
+    private static final class ProfileVideoAccum {
+        String token = "";
+        String mime = "video/mp4";
+        final ProfileDomChunkSet chunks = new ProfileDomChunkSet();
+
+        void ensure(String t, String m) {
+            if (!t.equals(token)) {
+                token = t;
+                mime = (m == null || m.isEmpty()) ? "video/mp4" : m;
+                chunks.reset();
+            }
+        }
+    }
+
+    private void acceptProfileDomChunk(long accountId, String dumpId, String kind,
+                                       int seq, int total, String chunk) {
+        if (dumpId == null || dumpId.isEmpty() || kind == null) return;
+        ProfileDomAccum acc;
+        String meta = null;
+        String html = null;
+        synchronized (profileDomAccums) {
+            acc = profileDomAccums.get(accountId);
+            if (acc == null) {
+                acc = new ProfileDomAccum();
+                profileDomAccums.put(accountId, acc);
+            }
+            acc.ensure(dumpId);
+            if ("meta".equals(kind)) {
+                acc.meta.add(seq, total, chunk);
+            } else if ("html".equals(kind)) {
+                acc.html.add(seq, total, chunk);
+            } else {
+                return;
+            }
+            if (acc.meta.isComplete() && acc.html.isComplete()) {
+                meta = acc.meta.join();
+                html = acc.html.join();
+                profileDomAccums.remove(accountId);
+            }
+        }
+        if (meta != null && html != null) {
+            DiagLog.saveProfileDomDump(accountId, meta, html);
+            DiagLog.log("profile-dom", "saved acct=" + accountId
+                    + " metaLen=" + meta.length() + " htmlLen=" + html.length());
+        }
+    }
+
+    private void acceptProfileVideoChunk(long accountId, String token, int seq, int total,
+                                         String mime, String chunk) {
+        if (token == null || token.isEmpty()) return;
+        ProfileVideoAccum acc;
+        String b64 = null;
+        String mimeOut = "video/mp4";
+        synchronized (profileVideoAccums) {
+            acc = profileVideoAccums.get(accountId);
+            if (acc == null) {
+                acc = new ProfileVideoAccum();
+                profileVideoAccums.put(accountId, acc);
+            }
+            acc.ensure(token, mime);
+            acc.chunks.add(seq, total, chunk);
+            if (acc.chunks.isComplete()) {
+                b64 = acc.chunks.join();
+                mimeOut = acc.mime;
+                profileVideoAccums.remove(accountId);
+            }
+        }
+        if (b64 != null) {
+            final String data = b64;
+            final String m = mimeOut;
+            downloadExecutor.execute(() -> decodeVideoAvatar(accountId, m, data));
+        }
+    }
+
+    private void decodeVideoAvatar(long accountId, String mime, String base64) {
+        byte[] raw;
+        try {
+            raw = Base64.decode(base64, Base64.DEFAULT);
+        } catch (Exception e) {
+            DiagLog.log("[profilesync]", "stage=video-decode FAILED acct=" + accountId
+                    + " reason=base64-" + e.getClass().getSimpleName());
+            fallbackAvatarToScreenshot(accountId, "video-base64");
+            return;
+        }
+        if (raw == null || raw.length < 128 || raw.length > 16 * 1024 * 1024) {
+            DiagLog.log("[profilesync]", "stage=video-decode FAILED acct=" + accountId
+                    + " reason=size-" + (raw == null ? -1 : raw.length));
+            fallbackAvatarToScreenshot(accountId, "video-size");
+            return;
+        }
+        String mimeLower = mime == null ? "" : mime.toLowerCase(Locale.US);
+        String ext = mimeLower.contains("webm") ? ".webm"
+                : (mimeLower.contains("quicktime") ? ".mov" : ".mp4");
+        File tmp = new File(getCacheDir(), "avatar-video-" + accountId + "-"
+                + System.currentTimeMillis() + ext);
+        MediaMetadataRetriever mmr = null;
+        Bitmap frame = null;
+        Bitmap scaled = null;
+        try {
+            try (FileOutputStream os = new FileOutputStream(tmp)) {
+                os.write(raw);
+            }
+            mmr = new MediaMetadataRetriever();
+            mmr.setDataSource(tmp.getAbsolutePath());
+            long durMs = 0L;
+            try {
+                String ds = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                if (ds != null && !ds.isEmpty()) durMs = Long.parseLong(ds);
+            } catch (Exception ignored) {
+            }
+            long atUs = durMs > 120L ? Math.min(700000L, durMs * 500L) : 0L;
+            frame = mmr.getFrameAtTime(atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            if (looksBlankBitmap(frame)) {
+                Bitmap alt = mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                if (alt != null && !looksBlankBitmap(alt)) {
+                    if (frame != null) frame.recycle();
+                    frame = alt;
+                } else if (alt != null) {
+                    alt.recycle();
+                }
+            }
+            if (looksBlankBitmap(frame)) {
+                DiagLog.log("[profilesync]", "stage=video-decode FAILED acct=" + accountId
+                        + " reason=blank-frame bytes=" + raw.length);
+                fallbackAvatarToScreenshot(accountId, "video-blank");
+                return;
+            }
+            scaled = squareScaledBitmap(frame, 256);
+            byte[] png = compressPng(scaled);
+            if (png != null && AvatarStore.persist(MainActivity.this, accountId, png)) {
+                pendingAvatarRects.remove(accountId);
+                DiagLog.log("[profilesync]", "stage=video-decode ok acct=" + accountId
+                        + " bytes=" + raw.length + " png=" + png.length);
+                saveAvatarResult(accountId, png.length, "video");
+            } else {
+                DiagLog.log("[profilesync]", "stage=video-decode FAILED acct=" + accountId
+                        + " reason=persist");
+                fallbackAvatarToScreenshot(accountId, "video-persist");
+            }
+        } catch (Exception e) {
+            DiagLog.log("[profilesync]", "stage=video-decode FAILED acct=" + accountId
+                    + " reason=" + e.getClass().getSimpleName());
+            fallbackAvatarToScreenshot(accountId, "video-exception");
+        } finally {
+            try {
+                if (mmr != null) mmr.release();
+            } catch (Exception ignored) {
+            }
+            if (frame != null) frame.recycle();
+            if (scaled != null && scaled != frame) scaled.recycle();
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
+    }
+
+    private void fallbackAvatarToScreenshot(long accountId, String reason) {
+        String rect = pendingAvatarRects.get(accountId);
+        if (rect == null || rect.isEmpty()) {
+            DiagLog.log("[profilesync]", "stage=avatar-fallback skipped acct=" + accountId
+                    + " reason=no-rect after=" + reason);
+            return;
+        }
+        DiagLog.log("[profilesync]", "stage=avatar-fallback acct=" + accountId
+                + " reason=" + reason);
+        mainHandler.post(() -> captureAvatarFromScreenshot(accountId, rect));
+    }
+
+    private void captureAvatarFromScreenshot(long accountId, String rectJson) {
+        if (isFinishing() || isDestroyed() || geckoEngine == null) return;
+        if (rectJson == null || rectJson.isEmpty()) return;
+        long current = geckoEngine.currentAccountId();
+        if (current != accountId) {
+            DiagLog.log("[profilesync]", "stage=avatar-screenshot skipped acct=" + accountId
+                    + " current=" + current + " reason=not-current");
+            return;
+        }
+        geckoEngine.captureCurrentPreview((bmp, source) -> {
+            try {
+                applyScreenshotAvatar(accountId, rectJson, bmp, source);
+            } catch (Exception e) {
+                DiagLog.log("[profilesync]", "stage=avatar-screenshot FAILED acct=" + accountId
+                        + " reason=" + e.getClass().getSimpleName());
+            }
+        }, err -> DiagLog.log("[profilesync]", "stage=avatar-screenshot FAILED acct=" + accountId
+                + " reason=" + err));
+    }
+
+    private void applyScreenshotAvatar(long accountId, String rectJson, Bitmap bmp, String source) {
+        if (bmp == null || bmp.getWidth() <= 0 || bmp.getHeight() <= 0) return;
+        JSONObject rect;
+        try {
+            rect = new JSONObject(rectJson);
+        } catch (Exception e) {
+            DiagLog.log("[profilesync]", "stage=avatar-screenshot FAILED acct=" + accountId
+                    + " reason=rect-json");
+            return;
+        }
+        double x = rect.optDouble("x", 0);
+        double y = rect.optDouble("y", 0);
+        double w = rect.optDouble("w", 0);
+        double h = rect.optDouble("h", 0);
+        double vw = rect.optDouble("vw", 0);
+        double vh = rect.optDouble("vh", 0);
+        if (!(w >= 8) || !(h >= 8) || !(vw > 0) || !(vh > 0)) {
+            DiagLog.log("[profilesync]", "stage=avatar-screenshot FAILED acct=" + accountId
+                    + " reason=rect-invalid");
+            return;
+        }
+        double sx = bmp.getWidth() / vw;
+        double sy = bmp.getHeight() / vh;
+        int left = (int) Math.round(x * sx);
+        int top = (int) Math.round(y * sy);
+        int cw = (int) Math.round(w * sx);
+        int ch = (int) Math.round(h * sy);
+        left = Math.max(0, Math.min(bmp.getWidth() - 8, left));
+        top = Math.max(0, Math.min(bmp.getHeight() - 8, top));
+        cw = Math.max(8, Math.min(bmp.getWidth() - left, cw));
+        ch = Math.max(8, Math.min(bmp.getHeight() - top, ch));
+        Bitmap crop = null;
+        Bitmap scaled = null;
+        try {
+            crop = Bitmap.createBitmap(bmp, left, top, cw, ch);
+            if (looksBlankBitmap(crop)) {
+                DiagLog.log("[profilesync]", "stage=avatar-screenshot FAILED acct=" + accountId
+                        + " reason=blank-crop " + cw + "x" + ch);
+                return;
+            }
+            scaled = squareScaledBitmap(crop, 256);
+            byte[] png = compressPng(scaled);
+            if (png != null && AvatarStore.persist(MainActivity.this, accountId, png)) {
+                pendingAvatarRects.remove(accountId);
+                DiagLog.log("[profilesync]", "stage=avatar-screenshot ok acct=" + accountId
+                        + " source=" + source + " png=" + png.length);
+                saveAvatarResult(accountId, png.length, "screenshot");
+            } else {
+                DiagLog.log("[profilesync]", "stage=avatar-screenshot FAILED acct=" + accountId
+                        + " reason=persist");
+            }
+        } finally {
+            if (crop != null) crop.recycle();
+            if (scaled != null && scaled != crop) scaled.recycle();
+        }
+    }
+
+    private void saveAvatarResult(long accountId, int bytes, String source) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || store == null) return;
+            Account target = store.findById(accountId);
+            if (target == null) return;
+            target.hasImage = true;
+            AvatarStore.evict(accountId);
+            store.save();
+            DiagLog.log("[profilesync]", "stage=avatar-saved acct=" + accountId
+                    + " source=" + source + " bytes=" + bytes);
+            ShortcutsHelper.refresh(MainActivity.this, target, AvatarStore.shortcutIcon(MainActivity.this, target));
+            renderAccounts();
+            refreshMergedPoolBar();
+            toast(getString(R.string.toast_profile_synced_avatar, target.name));
+        });
+    }
+
+    private static boolean looksBlankBitmap(Bitmap bmp) {
+        if (bmp == null || bmp.getWidth() < 8 || bmp.getHeight() < 8) return true;
+        try {
+            int w = bmp.getWidth(), h = bmp.getHeight();
+            int visible = 0, min = 255, max = 0;
+            for (int gy = 0; gy < 16; gy++) {
+                for (int gx = 0; gx < 16; gx++) {
+                    int x = Math.min(w - 1, (int) ((gx + 0.5f) * w / 16f));
+                    int y = Math.min(h - 1, (int) ((gy + 0.5f) * h / 16f));
+                    int p = bmp.getPixel(x, y);
+                    int a = (p >>> 24) & 255;
+                    if (a > 8) {
+                        visible++;
+                        int r = (p >> 16) & 255;
+                        int g = (p >> 8) & 255;
+                        int b = p & 255;
+                        int l = Math.round(0.299f * r + 0.587f * g + 0.114f * b);
+                        if (l < min) min = l;
+                        if (l > max) max = l;
+                    }
+                }
+            }
+            if (visible < 4) return true;
+            return (max - min) < 4;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static Bitmap squareScaledBitmap(Bitmap src, int size) {
+        int w = src.getWidth(), h = src.getHeight();
+        int side = Math.min(w, h);
+        int sx = Math.max(0, (w - side) / 2);
+        int sy = Math.max(0, (h - side) / 2);
+        Bitmap cropped = (side == w && side == h)
+                ? src : Bitmap.createBitmap(src, sx, sy, side, side);
+        Bitmap scaled = Bitmap.createScaledBitmap(cropped, size, size, true);
+        if (scaled != cropped && cropped != src) cropped.recycle();
+        return scaled;
+    }
+
+    private static byte[] compressPng(Bitmap bmp) {
+        if (bmp == null) return null;
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, bos)) return null;
+            return bos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
 
     private View rootFrame;
     private DrawerLayout drawerLayout;
@@ -3700,6 +4064,14 @@ public class MainActivity extends AppCompatActivity {
                             break;
                         case "onStandaloneQuota":
                             bridge.onStandaloneQuota(args.optString(0));
+                            break;
+                        case "onProfileDom":
+                            bridge.onProfileDom(args.optString(0), args.optString(1),
+                                    args.optInt(2), args.optInt(3), args.optString(4));
+                            break;
+                        case "onProfileVideo":
+                            bridge.onProfileVideo(args.optString(0), args.optInt(1),
+                                    args.optInt(2), args.optString(3), args.optString(4));
                             break;
                         default:
                             DiagLog.log("[bridge]", "unknown method " + name + "." + method);
@@ -14102,6 +14474,15 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void onProfileSync(String json) {
             if (json == null || json.isEmpty()) return;
+            // gecko48: 先同步存下头像容器 rect，避免视频分片/解码早于 UI 线程
+            // handleProfileSyncResult 执行，导致失败兜底时拿不到 rect。
+            try {
+                JSONObject obj = new JSONObject(json);
+                String rect = obj.optString("avatarRect", "");
+                if (rect != null && !rect.isEmpty()) pendingAvatarRects.put(accountId, rect);
+                else pendingAvatarRects.remove(accountId);
+            } catch (Exception ignored) {
+            }
             mainHandler.post(() -> handleProfileSyncResult(accountId, json));
         }
 
@@ -14109,6 +14490,16 @@ public class MainActivity extends AppCompatActivity {
         public void onStandaloneQuota(String json) {
             if (json == null || json.isEmpty()) return;
             mainHandler.post(() -> handleStandaloneQuotaResult(accountId, json));
+        }
+
+        @JavascriptInterface
+        public void onProfileDom(String dumpId, String kind, int seq, int total, String chunk) {
+            acceptProfileDomChunk(accountId, dumpId, kind, seq, total, chunk);
+        }
+
+        @JavascriptInterface
+        public void onProfileVideo(String token, int seq, int total, String mime, String chunk) {
+            acceptProfileVideoChunk(accountId, token, seq, total, mime, chunk);
         }
     }
 
@@ -14162,18 +14553,36 @@ public class MainActivity extends AppCompatActivity {
         Account a = store.findById(accountId);
         if (a == null) return;
         AccountProfileSyncHelper.SyncedProfile synced = AccountProfileSyncHelper.parseProfileSyncJson(rawJson);
+        String via = "";
+        String rectJson = "";
+        boolean avatarPending = false;
+        try {
+            JSONObject obj = new JSONObject(rawJson);
+            via = obj.optString("via", "");
+            rectJson = obj.optString("avatarRect", "");
+            avatarPending = obj.optBoolean("avatarPending", false);
+        } catch (Exception ignored) {
+        }
         DiagLog.log("[profilesync]", "stage=recv acct=" + accountId
                 + " len=" + (rawJson != null ? rawJson.length() : 0)
                 + " name=" + (synced != null && !synced.name.isEmpty() ? synced.name : "(empty)")
                 + " avatarBytes~" + (synced != null
-                        ? Math.round(synced.avatarDataUrl.length() * 3.0 / 4) : 0));
-        if (synced == null || !synced.hasAnyData()) {
+                        ? Math.round(synced.avatarDataUrl.length() * 3.0 / 4) : 0)
+                + " via=" + (via.isEmpty() ? "-" : via)
+                + " pending=" + avatarPending
+                + " rect=" + (rectJson != null && !rectJson.isEmpty()));
+        if (synced == null || (!synced.hasAnyData() && (rectJson == null || rectJson.isEmpty()))) {
             DiagLog.log("[profilesync]", "stage=fail acct=" + accountId + " reason=empty-result");
             toast(getString(R.string.toast_profile_sync_empty));
             return;
         }
         final String newName = synced.name;
         final String avatarDataUrl = synced.avatarDataUrl;
+        final String finalRect = rectJson == null ? "" : rectJson;
+        final String finalVia = via == null ? "" : via;
+        final boolean screenshotFallback = "screenshot-fallback".equals(finalVia) && !finalRect.isEmpty();
+        final boolean waitingAvatar = avatarPending && avatarDataUrl.isEmpty()
+                && !screenshotFallback && !finalRect.isEmpty();
         downloadExecutor.execute(() -> {
             boolean savedAvatar = false;
             if (!avatarDataUrl.isEmpty()) {
@@ -14184,6 +14593,7 @@ public class MainActivity extends AppCompatActivity {
                         byte[] png = AvatarStore.convertBytesToPng(rawImg);
                         if (png != null && AvatarStore.persist(MainActivity.this, accountId, png)) {
                             savedAvatar = true;
+                            pendingAvatarRects.remove(accountId);
                         }
                     }
                 } catch (Exception ignored) {
@@ -14204,7 +14614,9 @@ public class MainActivity extends AppCompatActivity {
                     AvatarStore.evict(accountId);
                 }
                 DiagLog.log("[profilesync]", "stage=saved acct=" + accountId
-                        + " nameChanged=" + nameChanged + " avatar=" + finalSavedAvatar);
+                        + " nameChanged=" + nameChanged + " avatar=" + finalSavedAvatar
+                        + " via=" + (finalVia.isEmpty() ? "-" : finalVia)
+                        + " waitingAvatar=" + waitingAvatar);
                 if (nameChanged || finalSavedAvatar) {
                     store.save();
                     ShortcutsHelper.refresh(MainActivity.this, target,
@@ -14218,7 +14630,11 @@ public class MainActivity extends AppCompatActivity {
                     } else {
                         toast(getString(R.string.toast_profile_synced, target.name));
                     }
-                } else {
+                }
+                if (screenshotFallback) {
+                    mainHandler.postDelayed(
+                            () -> captureAvatarFromScreenshot(accountId, finalRect), 250L);
+                } else if (!nameChanged && !finalSavedAvatar && !waitingAvatar) {
                     toast(getString(R.string.toast_profile_sync_empty));
                 }
             });

@@ -947,7 +947,55 @@ public final class DiagLog {
         if (f == null) return sb.append("(日志未初始化)\n").toString();
         appendFile(sb, new File(f.getParentFile(), "diag.log.1"));
         appendFile(sb, f);
+        File pageDump = new File(f.getParentFile(), "page-dump.log");
+        if (pageDump.exists()) {
+            sb.append("\n=== 页面 DOM 快照（最新一次，含头像固定容器与完整 HTML）===\n");
+            appendFile(sb, pageDump);
+        }
         return sb.toString();
+    }
+
+    /**
+     * 保存最近一次头像同步时的页面 DOM 取证快照。单独落盘，避免 2MB 日志轮转
+     * 把它挤掉；导出诊断日志时作为附加章节拼进导出文件。
+     */
+    public static synchronized void saveProfileDomDump(long accountId, String metaJson,
+                                                        String html) {
+        File f = logFile;
+        if (f == null) return;
+        File dir = f.getParentFile();
+        if (dir == null) return;
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== PAGE DOM DUMP ===\n");
+        sb.append("account=").append(accountId).append('\n');
+        sb.append("captured_at=").append(TS.format(new Date())).append('\n');
+        sb.append("--- META ---\n");
+        if (metaJson != null) sb.append(metaJson);
+        sb.append("\n--- FULL HTML ---\n");
+        if (html != null) sb.append(html);
+        sb.append("\n=== END PAGE DOM DUMP ===\n");
+        String content = sb.toString();
+        if (content.length() > 1600000) {
+            content = content.substring(0, 1600000)
+                    + "\n<truncated totalChars=" + content.length() + ">\n=== END PAGE DOM DUMP ===\n";
+        }
+        File out = new File(dir, "page-dump.log");
+        File tmp = new File(dir, "page-dump.log.tmp");
+        try {
+            try (FileOutputStream os = new FileOutputStream(tmp, false)) {
+                os.write(content.getBytes(StandardCharsets.UTF_8));
+            }
+            //noinspection ResultOfMethodCallIgnored
+            out.delete();
+            if (!tmp.renameTo(out)) {
+                try (FileOutputStream os = new FileOutputStream(out, false)) {
+                    os.write(content.getBytes(StandardCharsets.UTF_8));
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private static void appendFile(StringBuilder sb, File f) {

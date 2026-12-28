@@ -1324,7 +1324,9 @@ public final class GeckoEngine {
                         && !msg.optString("argsJson").isEmpty();
                 JSONArray args = parseBridgeArgs(msg);
                 if (!"onChunk".equals(msg.optString("method"))
-                        && !"onMediaChunk".equals(msg.optString("method"))) {
+                        && !"onMediaChunk".equals(msg.optString("method"))
+                        && !"onProfileDom".equals(msg.optString("method"))
+                        && !"onProfileVideo".equals(msg.optString("method"))) {
                     DiagLog.log("[bridge]", "acct=" + accountId + " "
                             + msg.optString("name") + "." + msg.optString("method")
                             + " argc=" + args.length()

@@ -836,6 +836,7 @@
                     android:background="@drawable/bg_rail_btn"
                     android:contentDescription="@string/cd_diag_export"
                     android:src="@drawable/ic_download"
+                    android:visibility="gone"
                     app:tint="@color/icon_primary" />
 
                 <ImageButton
