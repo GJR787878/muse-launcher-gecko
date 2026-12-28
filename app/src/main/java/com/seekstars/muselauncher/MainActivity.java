@@ -7880,9 +7880,9 @@ public class MainActivity extends AppCompatActivity {
         return row;
     }
 
-    /** gecko23 真窗口小窗：持久 GeckoView 按 2.5 倍布局渲染后缩放显示
-     *  （页面 viewport 约 460dp 宽，缩略图可读；直接按卡片尺寸渲染
-     *  viewport 太窄布局挤压）。触摸盾盖住真窗口：点击只切换账号、
+    /** gecko23 真窗口小窗：持久 GeckoView 按主区实际尺寸布局渲染，
+     *  fit 等比缩小整页完整显示进小窗（gecko25，不裁剪不重排）。
+     *  触摸盾盖住真窗口：点击只切换账号、
      *  长按只开菜单，输入/焦点/键盘永远只给主区。挂载失败返回 null
      *  回退抓帧预览，不假装真窗口。 */
     private View makeTrueWindowPreview(Account a) {
@@ -7915,26 +7915,28 @@ public class MainActivity extends AppCompatActivity {
         int frameH = dp(previewHeightDp());
         ViewGroup parent = (ViewGroup) gv.getParent();
         if (parent != null) parent.removeView(gv);
-        // gecko24 等比：按主区宽高比布局真窗口 viewport（页面布局与
-        // 主区一致），scaleX=scaleY 等比缩放，垂直居中裁切进小窗，
-        // 不再按小窗 0.6 宽高比挤压页面导致比例不对。
+        // gecko25 完整等比：真窗口按主区实际尺寸布局（viewport 与主区
+        // 完全一致，页面不重排），再 fit 缩放整页进小窗：scale 取
+        // 宽/高两个方向的较小值，水平垂直居中，留边不裁剪。
+        // gecko24 按主区宽高比布局后垂直居中裁切进 0.6 高宽比小窗，
+        // 主区高宽比 >0.6 时上下被裁（Valeria 反馈缩放裁剪），废弃。
         int mainW = webContainer != null ? webContainer.getWidth() : 0;
         int mainH = webContainer != null ? webContainer.getHeight() : 0;
-        float mainAspect = (mainW > 0 && mainH > 0)
-                ? (float) mainH / mainW : 0.62f;
-        int layoutW = Math.round(frameW * TRUE_WINDOW_SCALE);
-        int layoutH = Math.round(layoutW * mainAspect);
+        int layoutW = mainW > 0 ? mainW : Math.round(frameW * TRUE_WINDOW_SCALE);
+        int layoutH = mainH > 0 ? mainH
+                : Math.round(layoutW * 0.62f);
+        float fitScale = Math.min((float) frameW / layoutW,
+                (float) frameH / layoutH);
         gv.setLayoutParams(new FrameLayout.LayoutParams(layoutW, layoutH));
         gv.setPivotX(0f);
         gv.setPivotY(0f);
-        gv.setScaleX(1f / TRUE_WINDOW_SCALE);
-        gv.setScaleY(1f / TRUE_WINDOW_SCALE);
-        float scaledH = layoutH / TRUE_WINDOW_SCALE;
-        gv.setTranslationX(0f);
-        gv.setTranslationY((frameH - scaledH) / 2f);
-        DiagLog.log("[truewindow]", "aspect acct=" + a.id + " frame=" + frameW + "x" + frameH
-                + " layout=" + layoutW + "x" + layoutH + " mainAspect=" + mainAspect
-                + " scale=" + (1f / TRUE_WINDOW_SCALE));
+        gv.setScaleX(fitScale);
+        gv.setScaleY(fitScale);
+        gv.setTranslationX((frameW - layoutW * fitScale) / 2f);
+        gv.setTranslationY((frameH - layoutH * fitScale) / 2f);
+        DiagLog.log("[truewindow]", "fit acct=" + a.id + " frame=" + frameW + "x" + frameH
+                + " layout=" + layoutW + "x" + layoutH
+                + " scale=" + fitScale + " crop=none");
         frame.addView(gv);
         // 触摸盾：拦截全部触摸转发卡片点击/长按，真窗口不进页面输入
         View shield = new View(this);
