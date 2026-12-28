@@ -1,27 +1,70 @@
-// 下载隔离世界版（gecko28）：
-// 旧链路 blob:/data: 靠页面 eval fetch 桥 + revokeObjectURL guard，
-// CSP 拦页面注入时 guard 只装进隔离世界、页面立刻 revoke，blob 失效；
-// a[download] 点击也只能等 Gecko downloads 事件回 native 再 eval fetch，
-// 同样受 CSP/时序影响。改在本模块（content script 隔离世界）直接拦截
-// a[download] 与 blob:/data: 链接点击，fetch 流式分块（240KB）base64
-// 经 MuseDownload 桥回 native 落盘；native 主动下发 download-control
-// （http 附件/external-response）也走同一 fetch 通道，cookie/代理与
-// 页面一致。长按图片：Gecko 无 WebView HitTestResult，隔离世界监听
-// 长按 img 后回 native 弹保存菜单。
-// 全链路 [download] trigger/scheme/file/mime/bytes/fail。
+// 下载隔离世界版（gecko30 多路兜底）：
+// gecko29 真机证据：用户点的下载是 radix 菜单 button（非 a[href]），
+// 旧 click handler 无 a[href] 直接 return 不打日志 -> 零 click-miss；
+// 页面世界 hook（content.js 内联注入）被 CSP script-src 拦，
+// hookInstalled=false，临时 a[download].click()（未挂 DOM）与
+// fetch->blob->createObjectURL 全程无人看见，零 intercept/banner。
+// gecko30 三路兜底，任一路命中即横幅 0%->百分比->完成：
+//  1) document capture click 全量记录（首条必记+限流）；button/
+//     menuitem/a 无下载特征点击记 click-intent，开 15s 下载意图窗
+//     并通知 background（webRequest 附件响应按窗匹配，见 background.js）。
+//  2) 页面世界 hook 绕 CSP：wrappedJSObject + exportFunction 直接
+//     覆盖页面 URL.createObjectURL/revokeObjectURL、
+//     HTMLAnchorElement.prototype.click、window.open（不经内联脚本/
+//     eval，CSP 管不到）。createObjectURL 记录 blob 对象引用（大小/
+//     type），强意图窗内命中即接管：直接读 blob 对象分块回传
+//     （免疫页面随即 revokeObjectURL，也不依赖 blob URL 跨世界
+//     fetch）；临时 a.click 带 download 文件名时采用其文件名。
+//  3) background webRequest fetch/XHR 附件响应（CD attachment /
+//     octet-stream / 文件类 content-type）与意图窗吻合时回 native
+//     接管（download-created -> handleWebDownload -> download-control
+//     回本模块 fetch），json/text 等普通 API 不拦。
+// 意图窗单次认领：任一路接管后其余路对同一意图只记 dedup-suppressed，
+// 避免 blob 路与 fetch-attachment 路双份下载。
+// 全链路 [download] stage=click/click-intent/hook-install/
+// createObjectURL/anchor-click/window-open/trigger/begin/end/fail。
 (function () {
   'use strict';
-  var VERSION = '1.1-isolated';
+  var VERSION = '2.0-multi';
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
   var CHUNK = 245760;
+  var INTENT_WINDOW_MS = 15000;
+  // createObjectURL 强意图命中后等临时 a.click 补文件名的宽限；
+  // a.click 通常同任务紧随其后，到了立即接管不等满宽限。宽限内
+  // background 的 fetch-attachment 若已认领同一意图，blob 路让行
+  // （此时尚未弹横幅，无占位 session 要收尾）。
+  var BLOB_GRACE_MS = 800;
 
+  // download.js 在 manifest 中先于 content.js 加载，__museDiagLog
+  // 尚不存在：早期日志（module-loaded/hook-install）先排队，出口
+  // 就绪后补发，否则正是 gecko29「零日志」类盲区。
+  var diagQueue = [];
+  var diagFlushTimer = null;
+  function flushDiag() {
+    if (typeof window.__museDiagLog !== 'function') return false;
+    while (diagQueue.length) {
+      try { window.__museDiagLog('download', diagQueue.shift()); } catch (e) {}
+    }
+    if (diagFlushTimer) { clearInterval(diagFlushTimer); diagFlushTimer = null; }
+    return true;
+  }
   function dlog(msg) {
-    try {
-      if (typeof window.__museDiagLog === 'function') {
-        window.__museDiagLog('download', '[download] ' + msg);
-      }
-    } catch (e) {}
+    var line = '[download] ' + msg;
+    if (typeof window.__museDiagLog === 'function') {
+      flushDiag();
+      try { window.__museDiagLog('download', line); } catch (e) {}
+      return;
+    }
+    if (diagQueue.length < 60) diagQueue.push(line);
+    if (!diagFlushTimer) {
+      var tries = 0;
+      diagFlushTimer = setInterval(function () {
+        if (flushDiag() || ++tries > 50) {
+          clearInterval(diagFlushTimer); diagFlushTimer = null;
+        }
+      }, 200);
+    }
   }
   function schemeOf(u) {
     var m = /^([a-z][a-z0-9+.-]*):/i.exec(String(u || ''));
@@ -32,6 +75,13 @@
       var x = new URL(String(u), location.href);
       return x.protocol + '//' + x.host + x.pathname;
     } catch (e) { return schemeOf(u) + ':(unparsable)'; }
+  }
+  // 文本摘要脱敏：压空白、长 token 串打码、截断。只用于判读按钮
+  // 是否下载入口（如「下载」/文件名），不记正文。
+  function textSummary(s, max) {
+    return String(s || '').replace(/\s+/g, ' ').trim()
+      .replace(/[A-Za-z0-9_\-]{24,}/g, '<tok>')
+      .slice(0, max || 48);
   }
   function bridge() {
     return (window.MuseDownload && typeof window.MuseDownload.onChunk === 'function')
@@ -55,9 +105,81 @@
     }
     return !cancelled(token);
   }
+  function newToken(prefix) {
+    return prefix + '-' + Date.now().toString(36) + '-' +
+      Math.random().toString(36).slice(2, 10);
+  }
+
+  // ---- 下载意图窗 ----
+  // strong=按钮文本/aria 含下载关键词或文件名；weak=普通 button/
+  // menuitem/a 点击。background 侧：CD attachment 响应 weak 即可
+  // 接管，octet/文件类 content-type 须 strong（防误拦普通 API）。
+  var STRONG_INTENT_RE = /下载|download|保存|导出|export|附件|attachment|\bsave\b/i;
+  var FILE_NAME_RE = /[^\s\/\\:*?"<>|]+\.(apk|zip|rar|7z|tar|gz|bz2|xz|pdf|docx?|xlsx?|pptx?|csv|txt|md|json|xml|mp3|mp4|mov|mkv|avi|wav|flac|png|jpe?g|gif|webp|svg|epub|mobi|dmg|exe|msi|deb|rpm|iso|bin)\b/i;
+  var intent = null; // {id, at, strong, text, filename, claimedBy}
+  function intentAgeMs() { return intent ? Date.now() - intent.at : -1; }
+  function intentActive() {
+    return !!intent && intentAgeMs() <= INTENT_WINDOW_MS && !intent.claimedBy;
+  }
+  function notifyBackground(obj) {
+    try {
+      if (typeof browser !== 'undefined' && browser.runtime &&
+          browser.runtime.sendMessage) {
+        var p = browser.runtime.sendMessage(obj);
+        if (p && p.catch) p.catch(function () {});
+      }
+    } catch (e) {}
+  }
+  function openIntent(strong, text, filename, via) {
+    intent = {
+      id: newToken('intent'), at: Date.now(), strong: !!strong,
+      text: textSummary(text, 48), filename: filename || '',
+      claimedBy: ''
+    };
+    dlog('stage=click-intent id=' + intent.id + ' strong=' + intent.strong +
+      ' via=' + via + ' windowMs=' + INTENT_WINDOW_MS +
+      ' text=[' + intent.text + ']' +
+      (intent.filename ? ' file=' + intent.filename : '') +
+      ' top=' + (window === window.top));
+    notifyBackground({
+      type: 'download-intent-window', intentId: intent.id,
+      strong: intent.strong, at: intent.at, windowMs: INTENT_WINDOW_MS
+    });
+    return intent;
+  }
+  // 本模块任一路接管时认领意图并通知 background 抑制其余路
+  // （含待定的 POST fetch-attachment 候选）。
+  function claimIntent(via) {
+    if (!intentActive()) return null;
+    intent.claimedBy = via;
+    dlog('stage=intent-claimed id=' + intent.id + ' via=' + via +
+      ' ageMs=' + intentAgeMs());
+    notifyBackground({ type: 'download-intent-claim', intentId: intent.id, via: via });
+    return intent;
+  }
+  // background fetch-attachment 路已认领：本模块 blob/anchor 路让行。
+  try {
+    if (typeof browser !== 'undefined' && browser.runtime &&
+        browser.runtime.onMessage) {
+      browser.runtime.onMessage.addListener(function (msg) {
+        if (!msg || msg.type !== 'download-fetch-claimed') return;
+        dlog('stage=fetch-attachment-claimed id=' + (msg.intentId || '-') +
+          ' url=' + safeUrl(msg.url || ''));
+        if (intent && msg.intentId === intent.id && !intent.claimedBy) {
+          intent.claimedBy = 'fetch-attachment';
+        }
+        if (pendingBlob && msg.intentId === pendingBlob.intentId) {
+          clearTimeout(pendingBlob.timer);
+          dlog('stage=dedup-suppressed via=createObjectURL reason=fetch-attachment-claimed' +
+            ' file=' + (pendingBlob.filename || '-'));
+          pendingBlob = null;
+        }
+      });
+    }
+  } catch (e) {}
 
   // 统一 fetch 下载：beginMode='intercept' 时 native 尚无 session，
-  // 先 onInterceptBegin 建 session；'control' 时 session 已由
+  // 先 onInterceptStart 建 session；'control' 时 session 已由
   // handleWebDownload 建好，直接 onBegin。失败统一 onFetchFailed，
   // native 对 http 回退原生重下、blob/data 报错。
   function runDownload(token, url, filename, trigger, beginMode) {
@@ -149,6 +271,102 @@
     }).catch(fail);
   }
 
+  // blob 对象直读下载：blob 引用在 createObjectURL 时已记录，
+  // 页面 revokeObjectURL 后仍可读；不依赖 blob URL 跨世界 fetch
+  // （隔离世界 fetch 页面 blob URL 可行性未证，作最后兜底）。
+  function runBlobDownload(blobUrl, blobObj, filename, trigger) {
+    var token = newToken('iso');
+    var size = 0, mime = '';
+    try { size = blobObj && blobObj.size || 0; } catch (e) {}
+    try { mime = blobObj && blobObj.type || ''; } catch (e) {}
+    dlog('stage=trigger via=' + trigger + ' scheme=blob file=' +
+      (filename || '-') + ' mime=' + (mime || '-') + ' length=' + size +
+      ' top=' + (window === window.top));
+    var b = bridge();
+    if (!b) {
+      dlog('stage=fail reason=bridge-missing via=' + trigger + ' scheme=blob');
+      return;
+    }
+    if (typeof b.onInterceptStart === 'function') {
+      try { b.onInterceptStart(token, blobUrl, filename || ''); } catch (e) {}
+    }
+    var began = false;
+    function begin(length) {
+      if (began) return;
+      began = true;
+      dlog('stage=begin via=' + trigger + ' scheme=blob mime=' +
+        (mime || '-') + ' length=' + length + ' file=' + (filename || '-'));
+      b.onInterceptBegin(token, blobUrl, filename || '', mime || '', '', length || 0);
+    }
+    function fail(err) {
+      var reason = String(err && err.message || err).slice(0, 200);
+      dlog('stage=fail via=' + trigger + ' scheme=blob began=' + began +
+        ' reason=' + reason);
+      if (cancelled(token)) return;
+      // begin 前 blob 直读失败：再试隔离世界 fetch(blobUrl)，
+      // 成功则同一 token 继续（占位 session 不变）；仍失败走
+      // onInterceptFailed 收横幅报错。begin 后失败直接终态。
+      if (!began && blobUrl) {
+        dlog('stage=blob-fetch-fallback via=' + trigger + ' reason=' + reason);
+        runDownload(token, blobUrl, filename || '',
+          trigger + '+blob-fetch', 'intercept');
+        return;
+      }
+      try { b.onFetchFailed(token, reason); } catch (e) {}
+    }
+    function emitAll(u8) {
+      if (!u8 || u8.length === 0) throw new Error('EMPTY');
+      begin(size || u8.length);
+      if (!emitSlice(b, token, u8)) {
+        dlog('stage=cancelled via=' + trigger + ' bytes=' + u8.length);
+        return;
+      }
+      dlog('stage=end via=' + trigger + ' scheme=blob bytes=' + u8.length);
+      b.onEnd(token);
+    }
+    try {
+      if (blobObj && typeof blobObj.stream === 'function') {
+        var reader = blobObj.stream().getReader();
+        var total = 0;
+        var pump = function () {
+          if (cancelled(token)) { try { reader.cancel(); } catch (e) {} return; }
+          return reader.read().then(function (step) {
+            if (cancelled(token)) { try { reader.cancel(); } catch (e) {} return; }
+            if (step.done) {
+              if (total === 0) throw new Error('EMPTY');
+              dlog('stage=end via=' + trigger + ' scheme=blob bytes=' + total);
+              b.onEnd(token);
+              return;
+            }
+            var v = step.value;
+            if (v && v.length > 0) {
+              // 页面世界 Uint8Array 转隔离世界副本再分块编码
+              var u8 = new Uint8Array(v);
+              begin(size);
+              total += u8.length;
+              if (!emitSlice(b, token, u8)) {
+                try { reader.cancel(); } catch (e) {}
+                dlog('stage=cancelled via=' + trigger + ' bytes=' + total);
+                return;
+              }
+            }
+            return pump();
+          });
+        };
+        pump().catch(fail);
+        return;
+      }
+      if (blobObj && typeof blobObj.arrayBuffer === 'function') {
+        blobObj.arrayBuffer().then(function (buf) {
+          if (cancelled(token)) return;
+          emitAll(new Uint8Array(buf));
+        }).catch(fail);
+        return;
+      }
+      throw new Error('blob-unreadable');
+    } catch (e) { fail(e); }
+  }
+
   // 下载特征判定：download 属性 / blob / data / 文件扩展名 /
   // /download 路径 / download=1 参数。普通导航不拦。
   var FILE_EXT = /\.(apk|zip|rar|7z|tar|gz|bz2|xz|pdf|docx?|xlsx?|pptx?|csv|txt|md|json|xml|mp3|mp4|mov|mkv|avi|wav|flac|png|jpe?g|gif|webp|svg|epub|mobi|dmg|exe|msi|deb|rpm|iso|bin)(\?|#|$)/i;
@@ -165,36 +383,80 @@
     } catch (e) {}
     return '';
   }
-  var missLogCount = 0, missLogWindow = 0;
-  function logMiss(href, why) {
-    var now = Date.now();
-    if (now - missLogWindow > 60000) { missLogWindow = now; missLogCount = 0; }
-    if (++missLogCount > 20) return;
-    dlog('stage=click-miss reason=' + why + ' scheme=' + schemeOf(href) +
-      ' top=' + (window === window.top) + ' url=' + safeUrl(href));
-  }
   function startIntercept(href, filename, via) {
-    var token = 'iso-' + Date.now().toString(36) + '-' +
-      Math.random().toString(36).slice(2, 10);
-    runDownload(token, href, filename || '', via, 'intercept');
+    claimIntent(via);
+    runDownload(newToken('iso'), href, filename || '', via, 'intercept');
+  }
+
+  // ---- click 全量记录 + 意图窗 ----
+  // gecko29 零 click-miss 根因：无 a[href] 直接 return 不打日志。
+  // 现在每条 capture click 都记（首条必记，其后 30 条/分钟限流，
+  // 强意图/下载命中不限流），含 target 标签/文本摘要/最近 a href/
+  // button 文本；button/menuitem/a 点击开意图窗供其余两路匹配。
+  var clickSeen = 0, clickLogCount = 0, clickLogWindow = 0;
+  function clickLogAllowed(always) {
+    if (always || clickSeen <= 1) return true;
+    var now = Date.now();
+    if (now - clickLogWindow > 60000) { clickLogWindow = now; clickLogCount = 0; }
+    return ++clickLogCount <= 30;
   }
   document.addEventListener('click', function (ev) {
     try {
-      if (ev.defaultPrevented || ev.button > 0) return;
+      if (ev.button > 0) return;
+      clickSeen++;
       var el = ev.target;
       var a = el && el.closest ? el.closest('a[href]') : null;
-      if (!a) return;
-      var href = a.href || '';
-      var hasDownload = a.hasAttribute('download');
-      var reason = downloadReason(href, hasDownload);
-      if (!reason) { logMiss(href, 'no-download-feature'); return; }
-      ev.preventDefault();
-      ev.stopPropagation();
-      dlog('stage=click-hit reason=' + reason + ' scheme=' + schemeOf(href) +
-        ' top=' + (window === window.top) + ' trusted=' + !!ev.isTrusted +
-        ' url=' + safeUrl(href));
-      startIntercept(href, hasDownload ? (a.getAttribute('download') || '') : '',
-        'click-intercept-' + reason);
+      var btn = el && el.closest
+        ? el.closest('button,[role="button"],[role="menuitem"],' +
+            '[role="menuitemcheckbox"],[role="menuitemradio"],' +
+            'input[type="button"],input[type="submit"]')
+        : null;
+      var targetTag = el && el.tagName ? el.tagName.toLowerCase() : '?';
+      var targetText = textSummary(el && (el.innerText || el.textContent), 48);
+      var btnText = btn
+        ? textSummary(btn.getAttribute && (btn.getAttribute('aria-label') ||
+            btn.getAttribute('title')) || btn.innerText || btn.textContent ||
+            btn.value, 64)
+        : '';
+      var aText = a ? textSummary(a.innerText || a.textContent, 48) : '';
+      var href = a ? (a.href || '') : '';
+      var hasDownload = !!(a && a.hasAttribute('download'));
+      var reason = href ? downloadReason(href, hasDownload) : '';
+      var intentText = btnText || aText || targetText;
+      var nameMatch = FILE_NAME_RE.exec(intentText);
+      var strong = STRONG_INTENT_RE.test(intentText) || !!nameMatch;
+      if (clickLogAllowed(strong || !!reason)) {
+        dlog('stage=click n=' + clickSeen + ' target=' + targetTag +
+          ' text=[' + targetText + ']' +
+          (btn ? ' button=[' + btnText + ']' : '') +
+          (a ? ' a=[' + aText + '] href=' + safeUrl(href) +
+            ' downloadAttr=' + hasDownload : ' a=none') +
+          ' trusted=' + !!ev.isTrusted +
+          ' top=' + (window === window.top));
+      }
+      if (ev.defaultPrevented) return;
+      if (a && reason) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        dlog('stage=click-hit reason=' + reason + ' scheme=' + schemeOf(href) +
+          ' top=' + (window === window.top) + ' trusted=' + !!ev.isTrusted +
+          ' url=' + safeUrl(href));
+        startIntercept(href, hasDownload ? (a.getAttribute('download') || '') : '',
+          'click-intercept-' + reason);
+        return;
+      }
+      if (a) {
+        dlog('stage=click-miss reason=no-download-feature scheme=' +
+          schemeOf(href) + ' top=' + (window === window.top) +
+          ' url=' + safeUrl(href));
+      }
+      // 无下载特征的 button/menuitem/a 点击：开意图窗。页面 JS
+      // 随后 fetch 文件 API / createObjectURL / 临时 a.click /
+      // 附件响应任一出现，都能与本窗匹配接管。
+      if (btn || a || strong) {
+        openIntent(strong, intentText, nameMatch ? nameMatch[0] : '',
+          btn ? 'button' : (a ? 'anchor' : 'text'));
+      }
     } catch (e) {
       dlog('stage=fail reason=click-handler ' + (e && e.message));
     }
@@ -208,6 +470,8 @@
       if (!reason) return;
       if (String(f.method || 'get').toLowerCase() !== 'get') {
         dlog('stage=click-miss reason=form-post-not-intercepted url=' + safeUrl(action));
+        // POST 导出附件响应由 background 按意图窗接管，先开强窗
+        openIntent(true, '', '', 'form-post');
         return;
       }
       ev.preventDefault();
@@ -217,6 +481,245 @@
       startIntercept(action, '', 'form-intercept-' + reason);
     } catch (e) {}
   }, true);
+
+  // ---- 页面世界 hook（wrappedJSObject + exportFunction 绕 CSP）----
+  // blobUrl -> {blob, size, type, at}，上限 20 条/60s 过期，
+  // 引用保留使 revoke 后仍可直读。
+  var blobMap = {};
+  var blobOrder = [];
+  var pendingBlob = null; // {url, blob, filename, intentId, timer}
+  var createLogCount = 0, createLogWindow = 0;
+  function rememberBlob(url, blobObj, size, type) {
+    if (!blobMap[url]) blobOrder.push(url);
+    blobMap[url] = { blob: blobObj, size: size, type: type, at: Date.now() };
+    while (blobOrder.length > 20) delete blobMap[blobOrder.shift()];
+  }
+  function onCreateObjectURL(url, blobObj, size, type) {
+    rememberBlob(url, blobObj, size, type);
+    var inWindow = intentActive();
+    var now = Date.now();
+    if (now - createLogWindow > 60000) { createLogWindow = now; createLogCount = 0; }
+    if (inWindow || ++createLogCount <= 20) {
+      dlog('stage=createObjectURL size=' + size + ' type=' + (type || '-') +
+        ' intent=' + (intent ? intent.id : 'none') +
+        ' intentAgeMs=' + intentAgeMs() +
+        ' strong=' + !!(intent && intent.strong) +
+        ' claimedBy=' + (intent && intent.claimedBy || '-') +
+        ' top=' + (window === window.top));
+    }
+    if (!inWindow || !intent.strong || size <= 0) return;
+    if (pendingBlob) {
+      dlog('stage=dedup-suppressed via=createObjectURL reason=pending-blob' +
+        ' size=' + size);
+      return;
+    }
+    // 强意图窗内命中：宽限等临时 a.click 补文件名（或 fetch 路认领
+    // 让行），宽限到期仍无人认领则以意图文件名猜测直接接管。
+    var cur = intent;
+    pendingBlob = {
+      url: url, blob: blobObj, filename: cur.filename || '',
+      intentId: cur.id, timer: null
+    };
+    pendingBlob.timer = setTimeout(function () {
+      var p = pendingBlob;
+      pendingBlob = null;
+      if (!p) return;
+      if (intent && intent.id === p.intentId && intent.claimedBy) {
+        dlog('stage=dedup-suppressed via=createObjectURL reason=claimed-by-' +
+          intent.claimedBy);
+        return;
+      }
+      dlog('stage=createObjectURL-takeover graceExpired=true file=' +
+        (p.filename || '-'));
+      claimIntent('createObjectURL');
+      runBlobDownload(p.url, p.blob, p.filename, 'createObjectURL');
+    }, BLOB_GRACE_MS);
+  }
+  function onAnchorClick(href, filename, connected) {
+    // filename 入参：null=无 download 属性，''=有属性无值
+    var reason = downloadReason(href, filename !== null);
+    dlog('stage=anchor-click reason=' + (reason || 'none') +
+      ' scheme=' + schemeOf(href) + ' connected=' + connected +
+      ' file=' + (filename || '-') + ' url=' + safeUrl(href) +
+      ' intentAgeMs=' + intentAgeMs() +
+      ' claimedBy=' + (intent && intent.claimedBy || '-') +
+      ' top=' + (window === window.top));
+    if (!reason) return false;
+    var name = filename || (intent && intent.filename) || '';
+    // pendingBlob 同 URL：采用 a[download] 文件名立即接管
+    if (pendingBlob && pendingBlob.url === href) {
+      var p = pendingBlob;
+      pendingBlob = null;
+      clearTimeout(p.timer);
+      claimIntent('anchor-click');
+      runBlobDownload(p.url, p.blob, name || p.filename, 'anchor-click-blob');
+      return true;
+    }
+    if (intent && intent.claimedBy && intentAgeMs() <= INTENT_WINDOW_MS) {
+      dlog('stage=dedup-suppressed via=anchor-click reason=claimed-by-' +
+        intent.claimedBy + ' url=' + safeUrl(href));
+      return true; // 已有路在下载，吞掉临时 a 避免 Gecko 再触发一份
+    }
+    claimIntent('anchor-click');
+    var rec = blobMap[href];
+    if (schemeOf(href) === 'blob' && rec && rec.blob) {
+      runBlobDownload(href, rec.blob, name, 'anchor-click-blob');
+    } else {
+      runDownload(newToken('iso'), href, name,
+        'anchor-click-' + reason, 'intercept');
+    }
+    return true;
+  }
+  function onWindowOpen(url) {
+    var reason = downloadReason(url, false);
+    dlog('stage=window-open reason=' + (reason || 'none') +
+      ' scheme=' + schemeOf(url) + ' url=' + safeUrl(url) +
+      ' intentAgeMs=' + intentAgeMs() +
+      ' top=' + (window === window.top));
+    if (!reason) return false;
+    if (intent && intent.claimedBy && intentAgeMs() <= INTENT_WINDOW_MS) {
+      dlog('stage=dedup-suppressed via=window-open reason=claimed-by-' +
+        intent.claimedBy + ' url=' + safeUrl(url));
+      return true;
+    }
+    claimIntent('window-open');
+    var rec = blobMap[url];
+    if (schemeOf(url) === 'blob' && rec && rec.blob) {
+      runBlobDownload(url, rec.blob, (intent && intent.filename) || '',
+        'window-open-blob');
+    } else {
+      runDownload(newToken('iso'), url, (intent && intent.filename) || '',
+        'window-open-' + reason, 'intercept');
+    }
+    return true;
+  }
+
+  var hookState = {};
+  function installPageHooks() {
+    var pw = null;
+    try { pw = window.wrappedJSObject; } catch (e) {}
+    if (!pw) {
+      dlog('stage=hook-install item=all ok=false reason=no-wrappedJSObject' +
+        ' top=' + (window === window.top));
+      return;
+    }
+    if (typeof exportFunction !== 'function') {
+      dlog('stage=hook-install item=all ok=false reason=no-exportFunction' +
+        ' top=' + (window === window.top));
+      return;
+    }
+    // 每项独立安装+回读校验，单项失败不拖垮其余项；重复调用
+    // （DOMContentLoaded 复检）只补装被页面覆盖/首装失败的项。
+    function install(name, getOrig, makeHook, assign, readBack) {
+      if (hookState[name] === 'ok') {
+        try {
+          if (readBack() === hookState[name + 'Fn']) return;
+          dlog('stage=hook-install item=' + name +
+            ' ok=false reason=overwritten-reinstalling');
+        } catch (e) {}
+      }
+      try {
+        var orig = getOrig();
+        if (typeof orig !== 'function') throw new Error('orig-missing');
+        var hook = makeHook(orig);
+        var exported = exportFunction(hook, pw);
+        assign(exported);
+        var ok = false;
+        try { ok = readBack() === exported; } catch (e) {}
+        hookState[name] = ok ? 'ok' : 'fail';
+        hookState[name + 'Fn'] = exported;
+        dlog('stage=hook-install item=' + name + ' ok=' + ok +
+          (ok ? '' : ' reason=readback-mismatch') +
+          ' top=' + (window === window.top));
+      } catch (e) {
+        hookState[name] = 'fail';
+        dlog('stage=hook-install item=' + name + ' ok=false reason=' +
+          String(e && e.message || e).slice(0, 120) +
+          ' top=' + (window === window.top));
+      }
+    }
+    install('URL.createObjectURL',
+      function () { return pw.URL && pw.URL.createObjectURL; },
+      function (orig) {
+        return function (obj) {
+          var url = orig.call(pw.URL, obj);
+          try {
+            var size = 0, type = '';
+            try { size = obj && obj.size || 0; } catch (e) {}
+            try { type = obj && obj.type || ''; } catch (e) {}
+            onCreateObjectURL(String(url), obj, size, type);
+          } catch (e) {
+            dlog('stage=fail reason=createObjectURL-hook ' + (e && e.message));
+          }
+          return url;
+        };
+      },
+      function (fn) { pw.URL.createObjectURL = fn; },
+      function () { return pw.URL.createObjectURL; });
+    install('URL.revokeObjectURL',
+      function () { return pw.URL && pw.URL.revokeObjectURL; },
+      function (orig) {
+        return function (url) {
+          try {
+            if (blobMap[String(url)]) {
+              dlog('stage=revokeObjectURL mapped=true pending=' +
+                !!(pendingBlob && pendingBlob.url === String(url)) +
+                ' note=blob-ref-retained');
+            }
+          } catch (e) {}
+          return orig.call(pw.URL, url);
+        };
+      },
+      function (fn) { pw.URL.revokeObjectURL = fn; },
+      function () { return pw.URL.revokeObjectURL; });
+    install('HTMLAnchorElement.prototype.click',
+      function () {
+        return pw.HTMLAnchorElement && pw.HTMLAnchorElement.prototype &&
+          pw.HTMLAnchorElement.prototype.click;
+      },
+      function (orig) {
+        return function () {
+          try {
+            var href = '';
+            var filename = null;
+            var connected = false;
+            try { href = this.href || ''; } catch (e) {}
+            try {
+              filename = this.hasAttribute && this.hasAttribute('download')
+                ? (this.getAttribute('download') || '') : null;
+            } catch (e) {}
+            try { connected = !!this.isConnected; } catch (e) {}
+            if (href && onAnchorClick(String(href), filename, connected)) return;
+          } catch (e) {
+            dlog('stage=fail reason=anchor-click-hook ' + (e && e.message));
+          }
+          return orig.apply(this, arguments);
+        };
+      },
+      function (fn) { pw.HTMLAnchorElement.prototype.click = fn; },
+      function () { return pw.HTMLAnchorElement.prototype.click; });
+    install('window.open',
+      function () { return pw.open; },
+      function (orig) {
+        return function (url) {
+          try {
+            if (url && onWindowOpen(String(url))) return null;
+          } catch (e) {
+            dlog('stage=fail reason=window-open-hook ' + (e && e.message));
+          }
+          return orig.apply(pw, arguments);
+        };
+      },
+      function (fn) { pw.open = fn; },
+      function () { return pw.open; });
+  }
+  installPageHooks();
+  // document_start 时页面对象可能尚未齐备/被后续脚本覆盖：
+  // DOMContentLoaded 与 +2.5s 各复检补装一次（已 ok 且未被覆盖跳过）。
+  try {
+    document.addEventListener('DOMContentLoaded', installPageHooks);
+  } catch (e) {}
+  setTimeout(installPageHooks, 2500);
 
   // 长按图片保存：600ms 按住 img 且位移 <12px 触发，回 native 弹菜单。
   var pressTimer = null;
@@ -264,13 +767,28 @@
       runDownload(String(token || ''), String(url || ''),
         String(filename || ''), 'native-control', 'control');
     },
-    // 页面世界 hook（window.open / 程序化 a.click）转来的下载意图，
-    // 在本 frame 隔离世界 fetch（blob 归属 frame 正确）。
+    // 页面世界 hook（content.js 内联版，若 CSP 放行）转来的下载
+    // 意图，在本 frame 隔离世界 fetch（blob 归属 frame 正确）。
     runIntercept: function (url, filename, via) {
-      startIntercept(String(url || ''), String(filename || ''),
+      var href = String(url || '');
+      var rec = blobMap[href];
+      if (schemeOf(href) === 'blob' && rec && rec.blob) {
+        claimIntent(String(via || 'page-intent'));
+        runBlobDownload(href, rec.blob, String(filename || ''),
+          String(via || 'page-intent'));
+        return;
+      }
+      startIntercept(href, String(filename || ''),
         String(via || 'page-intent'));
     },
-    downloadReason: downloadReason
+    downloadReason: downloadReason,
+    hookState: function () { return hookState; },
+    intentState: function () {
+      return intent ? {
+        id: intent.id, strong: intent.strong, ageMs: intentAgeMs(),
+        claimedBy: intent.claimedBy
+      } : null;
+    }
   };
   dlog('stage=module-loaded version=' + VERSION +
     ' top=' + (window === window.top));
