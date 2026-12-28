@@ -626,9 +626,9 @@
     <string name="toast_notify_on">System notifications enabled</string>
     <string name="toast_notify_off">System notifications disabled</string>
     <string name="toast_notify_test_sent">Test notification sent</string>
-    <string name="preview_badge_dom">DOM preview · Not a screenshot</string>
-    <string name="preview_badge_static">Static frame · Capture failed</string>
-    <string name="preview_badge_truewindow">Live window · Real-time</string>
+    <string name="preview_badge_dom">DOM</string>
+    <string name="preview_badge_static">Static</string>
+    <string name="preview_badge_truewindow">Live</string>
     <string name="toast_keepalive_on">Keep-alive on: all windows stay awake</string>
     <string name="toast_keepalive_off">Keep-alive off</string>
 </resources>
