@@ -424,6 +424,11 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             previewRealtimeTickCount++;
+            // gecko38: 下载期间降载，暂停抓帧（终态自动恢复）
+            if (!activeWebDownloads.isEmpty()) {
+                previewHandler.postDelayed(this, 1000L);
+                return;
+            }
             // gecko22: 全部已开账号每秒实时（当前 capturePixels，
             // 后台 captureTab，失败 DOM 预览/静态帧），不再只刷点击窗口。
             int liveAccounts = 0;
@@ -3507,7 +3512,10 @@ public class MainActivity extends AppCompatActivity {
                                     args.optString(2), args.optString(3));
                             break;
                         case "onIntentStart":
-                            bridge.onIntentStart(args.optString(0), args.optString(1));
+                            bridge.onIntentStart(args.optString(0), args.optString(1), args.optLong(2));
+                            break;
+                        case "onIntentProgress":
+                            bridge.onIntentProgress(args.optString(0), args.optLong(1), args.optLong(2));
                             break;
                         case "onLongPressImage":
                             bridge.onLongPressImage(args.optString(0), args.optString(1));
@@ -5806,7 +5814,7 @@ public class MainActivity extends AppCompatActivity {
          *  15s 显示等待秒数，60s 无命中横幅报超时原因（大文件
          *  经 WS 传输慢，等待窗与 download.js 强意图窗一致）。 */
         @JavascriptInterface
-        public void onIntentStart(String intentId, String filename) {
+        public void onIntentStart(String intentId, String filename, long totalBytes) {
             if (intentId == null || intentId.isEmpty()
                     || activeWebDownloads.containsKey(intentId)) return;
             // gecko36: 已有真实下载进行中时新 intent 不覆盖横幅
@@ -5826,11 +5834,29 @@ public class MainActivity extends AppCompatActivity {
                     intentId, accountId, "", null, START_URL, name, null,
                     null, "", store != null ? store.getDownloadTreeUri() : "", name);
             session.phase = "intent-waiting";
+            session.totalBytes = Math.max(0L, totalBytes);
             activeWebDownloads.put(intentId, session);
             DiagLog.log("[download]", "stage=intent-start acct=" + accountId
                     + " id=" + intentId + " file=" + name);
             runOnUiThread(() -> showDownloadPreparingBanner(intentId, name));
             scheduleDownloadWatchdog(session);
+        }
+
+        /** gecko38: WS rx 增量真实进度（封顶 99%，blob 到达后
+         *  写盘阶段按写盘字节到 100%）；无总大小只显示已传 MB。 */
+        @JavascriptInterface
+        public void onIntentProgress(String intentId, long transferred, long total) {
+            WebDownloadSession session = activeWebDownloads.get(intentId);
+            if (session == null || session.cancelled
+                    || !"intent-waiting".equals(session.phase)) return;
+            if (total > 0) session.totalBytes = total;
+            long done = Math.max(0L, transferred);
+            if (session.totalBytes > 0) {
+                done = Math.min(done, session.totalBytes * 99L / 100L);
+            }
+            session.downloadedBytes = done;
+            session.lastActivityAtMs = SystemClock.uptimeMillis();
+            notifyDownloadProgressThrottled(session, false);
         }
 
         /** 点击命中即弹横幅（不等首 chunk）：占位 session + 0% 横幅，
