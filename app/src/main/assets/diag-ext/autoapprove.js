@@ -1289,6 +1289,7 @@
 
   function scan() {
     if (!running || isHiddenBlocked()) return;
+    if (window.__museDownloadActive) return; // gecko38 下载降载
     pollRpcPeerApprovals();
     scanStyleCache = new Map();
     scanRenderedCache = new Map();
