@@ -25,7 +25,7 @@
 // createObjectURL/anchor-click/window-open/trigger/begin/end/fail。
 (function () {
   'use strict';
-  var VERSION = '2.4-diag';
+  var VERSION = '2.5';
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
   var CHUNK = 245760;
@@ -97,17 +97,59 @@
       return !!(b && b.isCancelled && b.isCancelled(token));
     } catch (e) { return false; }
   }
+  // gecko35 背压：native chunk 落盘后 ack，JS 最多 ACK_WINDOW 块
+  // 在途（约 3.9MB），大文件不再瞬间灌满 native 缓冲溢出。
+  // ack 10s 未到则放行（防旧 native/异常时死等），记 ack-timeout。
+  var ACK_WINDOW = 16;
+  var ackState = {}; // token -> {sent, acked, waiters:[fn]}
+  window.__museDownloadAck = function (token, bytes) {
+    var st = ackState[token];
+    if (!st) return;
+    st.acked++;
+    st.ackedBytes = bytes || st.ackedBytes;
+    var w = st.waiters.splice(0, st.waiters.length);
+    w.forEach(function (fn) { try { fn(); } catch (e) {} });
+  };
+  function waitAck(token, st) {
+    return new Promise(function (resolve) {
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        dlog('stage=ack-timeout token=' + token + ' sent=' + st.sent +
+          ' acked=' + st.acked);
+        st.acked = st.sent; // 放行后续，避免连环超时
+        resolve();
+      }, 10000);
+      st.waiters.push(function () {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
   function emitSlice(b, token, u8) {
-    for (var off = 0; off < u8.length; off += CHUNK) {
-      if (cancelled(token)) return false;
-      var end = Math.min(off + CHUNK, u8.length);
-      var parts = [];
-      for (var i = off; i < end; i += 8192) {
-        parts.push(String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + 8192, end))));
+    var st = ackState[token] || (ackState[token] = { sent: 0, acked: 0, ackedBytes: 0, waiters: [] });
+    var off = 0;
+    function step() {
+      while (off < u8.length) {
+        if (cancelled(token)) return Promise.resolve(false);
+        if (st.sent - st.acked >= ACK_WINDOW) {
+          return waitAck(token, st).then(step);
+        }
+        var end = Math.min(off + CHUNK, u8.length);
+        var parts = [];
+        for (var i = off; i < end; i += 8192) {
+          parts.push(String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + 8192, end))));
+        }
+        b.onChunk(token, btoa(parts.join('')));
+        st.sent++;
+        off = end;
       }
-      b.onChunk(token, btoa(parts.join('')));
+      return Promise.resolve(!cancelled(token));
     }
-    return !cancelled(token);
+    return step();
   }
   function newToken(prefix) {
     return prefix + '-' + Date.now().toString(36) + '-' +
@@ -322,11 +364,14 @@
             if (v && v.length > 0) {
               begin(ct, cd, cl);
               total += v.length;
-              if (!emitSlice(b, token, v)) {
-                try { reader.cancel(); } catch (e) {}
-                dlog('stage=cancelled via=' + trigger + ' bytes=' + total);
-                return;
-              }
+              return emitSlice(b, token, v).then(function (ok) {
+                if (!ok) {
+                  try { reader.cancel(); } catch (e) {}
+                  dlog('stage=cancelled via=' + trigger + ' bytes=' + total);
+                  return;
+                }
+                return pump();
+              });
             }
             return pump();
           });
@@ -338,13 +383,15 @@
         var u8 = new Uint8Array(buf);
         if (u8.length === 0) throw new Error('EMPTY');
         begin(ct, cd, u8.length);
-        if (!emitSlice(b, token, u8)) {
-          dlog('stage=cancelled via=' + trigger + ' bytes=' + u8.length);
-          return;
-        }
-        dlog('stage=end via=' + trigger + ' scheme=' + scheme +
-          ' bytes=' + u8.length);
-        b.onEnd(token);
+        return emitSlice(b, token, u8).then(function (ok) {
+          if (!ok) {
+            dlog('stage=cancelled via=' + trigger + ' bytes=' + u8.length);
+            return;
+          }
+          dlog('stage=end via=' + trigger + ' scheme=' + scheme +
+            ' bytes=' + u8.length);
+          b.onEnd(token);
+        });
       });
     }).catch(fail);
   }
@@ -395,12 +442,14 @@
     function emitAll(u8) {
       if (!u8 || u8.length === 0) throw new Error('EMPTY');
       begin(size || u8.length);
-      if (!emitSlice(b, token, u8)) {
-        dlog('stage=cancelled via=' + trigger + ' bytes=' + u8.length);
-        return;
-      }
-      dlog('stage=end via=' + trigger + ' scheme=blob bytes=' + u8.length);
-      b.onEnd(token);
+      return emitSlice(b, token, u8).then(function (ok) {
+        if (!ok) {
+          dlog('stage=cancelled via=' + trigger + ' bytes=' + u8.length);
+          return;
+        }
+        dlog('stage=end via=' + trigger + ' scheme=blob bytes=' + u8.length);
+        b.onEnd(token);
+      });
     }
     try {
       if (blobObj && typeof blobObj.stream === 'function') {
@@ -422,11 +471,14 @@
               var u8 = new Uint8Array(v);
               begin(size);
               total += u8.length;
-              if (!emitSlice(b, token, u8)) {
-                try { reader.cancel(); } catch (e) {}
-                dlog('stage=cancelled via=' + trigger + ' bytes=' + total);
-                return;
-              }
+              return emitSlice(b, token, u8).then(function (ok) {
+                if (!ok) {
+                  try { reader.cancel(); } catch (e) {}
+                  dlog('stage=cancelled via=' + trigger + ' bytes=' + total);
+                  return;
+                }
+                return pump();
+              });
             }
             return pump();
           });
@@ -437,7 +489,7 @@
       if (blobObj && typeof blobObj.arrayBuffer === 'function') {
         blobObj.arrayBuffer().then(function (buf) {
           if (cancelled(token)) return;
-          emitAll(new Uint8Array(buf));
+          return emitAll(new Uint8Array(buf));
         }).catch(fail);
         return;
       }
@@ -766,14 +818,13 @@
       if (typeof data === 'string') {
         var u8s = new TextEncoder().encode(data);
         ensureBegin(); total += u8s.length;
-        if (b) emitSlice(b, token, u8s);
-        return Promise.resolve();
+        return b ? emitSlice(b, token, u8s) : Promise.resolve();
       }
       if (typeof Blob !== 'undefined' && data instanceof Blob) {
         return data.arrayBuffer().then(function (buf) {
           var u8 = new Uint8Array(buf);
           ensureBegin(); total += u8.length;
-          if (b) emitSlice(b, token, u8);
+          return b ? emitSlice(b, token, u8) : null;
         });
       }
       var u8 = null;
@@ -785,8 +836,7 @@
         // 复制到隔离世界，避免页面后续改写同一 buffer
         var copy = new Uint8Array(u8);
         ensureBegin(); total += copy.length;
-        if (b) emitSlice(b, token, copy);
-        return Promise.resolve();
+        return b ? emitSlice(b, token, copy) : Promise.resolve();
       }
       dlog('stage=fail via=showSaveFilePicker reason=unknown-write-type ' +
         Object.prototype.toString.call(data));
