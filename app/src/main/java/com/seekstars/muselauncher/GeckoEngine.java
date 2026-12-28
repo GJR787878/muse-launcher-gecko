@@ -928,11 +928,79 @@ public final class GeckoEngine {
         }
     }
 
-    /** 通知页面下载已取消（同步 isCancelled 垫片读本地集合）。 */
+    /** 通知页面下载已取消：优先 content port 直达隔离世界（download.js
+     *  的 isCancelled 读隔离集合），eval 页面世界兜底。旧版只 eval，
+     *  CSP 拦注入时隔离 fetch 不知取消、继续分块回传。 */
     public void notifyDownloadCancelled(long accountId, String token) {
         if (token == null) return;
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        boolean sent = false;
+        if (port != null) {
+            try {
+                JSONObject msg = new JSONObject();
+                msg.put("type", "download-cancel");
+                msg.put("token", token);
+                port.postMessage(msg);
+                sent = true;
+            } catch (Exception ignored) {
+            }
+        }
+        DiagLog.log("[download]", "stage=cancel-notify acct=" + accountId
+                + " via=" + (sent ? "content-port" : "eval-only"));
         eval(accountId, "window.__museCancelDownload&&window.__museCancelDownload("
                 + JSONObject.quote(token) + ")", null);
+    }
+
+    /** 下载 fetch 下发到隔离世界 download.js（cookie/代理与页面一致，
+     *  不受 CSP 影响）。port 未就绪重试；最终失败回调 dispatched=false，
+     *  宿主走原生重下/报错终态，绝不让进度卡永久挂着。 */
+    public void downloadControl(long accountId, @NonNull String token,
+                                @NonNull String url, @Nullable String filename,
+                                @Nullable Consumer<Boolean> dispatched) {
+        downloadControlRetry(accountId, token, url, filename, dispatched, 0);
+    }
+
+    private void downloadControlRetry(long accountId, @NonNull String token,
+                                      @NonNull String url, @Nullable String filename,
+                                      @Nullable Consumer<Boolean> dispatched, int attempt) {
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        if (port != null) {
+            try {
+                JSONObject msg = new JSONObject();
+                msg.put("type", "download-control");
+                msg.put("accountId", accountId);
+                msg.put("token", token);
+                msg.put("url", url);
+                msg.put("filename", filename != null ? filename : "");
+                port.postMessage(msg);
+                DiagLog.log("[download]", "stage=send control-dispatched acct=" + accountId
+                        + " scheme=" + schemeOf(url) + " attempt=" + attempt
+                        + " url=" + DiagLog.safeUrl(url));
+                if (dispatched != null) dispatched.accept(true);
+            } catch (Exception e) {
+                DiagLog.log("[download]", "stage=fail control-dispatch acct=" + accountId
+                        + " " + e.getClass().getSimpleName());
+                if (dispatched != null) dispatched.accept(false);
+            }
+            return;
+        }
+        if (attempt >= 5) {
+            DiagLog.log("[download]", "stage=fail control-dropped (no top port) acct="
+                    + accountId + " scheme=" + schemeOf(url)
+                    + " hasSession=" + (s != null));
+            if (dispatched != null) dispatched.accept(false);
+            return;
+        }
+        mainHandler.postDelayed(() -> downloadControlRetry(
+                accountId, token, url, filename, dispatched, attempt + 1), 1200L);
+    }
+
+    private static String schemeOf(@Nullable String url) {
+        if (url == null) return "?";
+        int i = url.indexOf(':');
+        return i > 0 ? url.substring(0, i).toLowerCase(java.util.Locale.ROOT) : "?";
     }
 
     /**
@@ -1120,6 +1188,7 @@ public final class GeckoEngine {
                         + " autoapproveModule=" + msg.optBoolean("autoapproveModule")
                         + " quotaModule=" + msg.optBoolean("quotaModule")
                         + " taskprobeModule=" + msg.optBoolean("taskprobeModule")
+                        + " downloadModule=" + msg.optBoolean("downloadModule")
                         + " readyState=" + msg.optString("readyState")
                         + " registered=" + (top && sender != null && port != null)
                         + " url=" + DiagLog.safeUrl(msg.optString("url")));
@@ -1134,6 +1203,7 @@ public final class GeckoEngine {
                         : "taskboard".equals(kind) ? "[taskboard]"
                         : "quota".equals(kind) ? "[quota]"
                         : "profilesync".equals(kind) ? "[profilesync]"
+                        : "download".equals(kind) ? "[download]"
                         : "chain".equals(kind) ? "[chain]" : "[gecko-js]";
                 DiagLog.log(tag, "acct=" + accountId + " " + text);
                 break;
@@ -1231,7 +1301,13 @@ public final class GeckoEngine {
                 break;
             }
             case "download-created": {
-                if (isDuplicateDownload(msg.optString("url"))) break;
+                String dlUrl = msg.optString("url");
+                DiagLog.log("[download]", "stage=trigger via=downloads-onCreated acct="
+                        + accountId + " scheme=" + schemeOf(dlUrl)
+                        + " mime=" + msg.optString("mime")
+                        + " fileSize=" + msg.optLong("fileSize", -1L)
+                        + " url=" + DiagLog.safeUrl(dlUrl));
+                if (isDuplicateDownload(accountId, dlUrl)) break;
                 host.onDownload(accountId >= 0 ? accountId : currentAccountId,
                         msg.optString("url"), msg.optString("filename"),
                         msg.optString("mime"), msg.optString("referrer"));
@@ -1340,17 +1416,37 @@ public final class GeckoEngine {
 
     private final Map<String, Long> recentDownloads = new ConcurrentHashMap<>();
 
-    /** external-response 与 downloads.onCreated 双路去重（10s 窗口）。 */
-    private boolean isDuplicateDownload(@Nullable String url) {
+    /** external-response 与 downloads.onCreated 双路去重：仅 http(s)、
+     *  按账号+URL、3s 窗口。旧版 URL 单键 10s 且命中也刷新时间戳，
+     *  同链接合法重下被误杀且窗口被无限续命；blob/data 不去重
+     *  （blob URL 唯一、data 合法重复、且 data 全文作键占内存）。 */
+    private boolean isDuplicateDownload(long accountId, @Nullable String url) {
         if (url == null || url.isEmpty()) return false;
+        String scheme = schemeOf(url);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) return false;
+        String key = accountId + "|" + url;
         long now = System.currentTimeMillis();
-        Long prev = recentDownloads.put(url, now);
-        boolean dup = prev != null && now - prev < 10000L;
-        if (dup) DiagLog.log("[download-gecko]", "dedup hit " + DiagLog.safeUrl(url));
+        Long prev = recentDownloads.get(key);
+        boolean dup = prev != null && now - prev < 3000L;
+        if (!dup) recentDownloads.put(key, now);
+        if (dup) {
+            DiagLog.log("[download]", "stage=dedup-hit acct=" + accountId
+                    + " ageMs=" + (now - prev) + " url=" + DiagLog.safeUrl(url));
+        }
         if (recentDownloads.size() > 64) {
             recentDownloads.entrySet().removeIf(e -> now - e.getValue() > 60000L);
         }
         return dup;
+    }
+
+    private static String headerCi(@Nullable Map<String, String> headers, String name) {
+        if (headers == null) return null;
+        String v = headers.get(name);
+        if (v != null) return v;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) return e.getValue();
+        }
+        return null;
     }
 
     private boolean isMainSession(@NonNull GeckoSession s) {
@@ -1408,16 +1504,18 @@ public final class GeckoEngine {
                     // 避免流式写与重下双路不一致；blob/data 仍走页面 fetch 桥。
                     String uri = response.uri;
                     Map<String, String> headers = response.headers;
-                    String cd = headers != null ? headers.get("content-disposition") : null;
-                    String mime = headers != null ? headers.get("content-type") : null;
-                    DiagLog.log("[gecko]", "external-response acct=" + accountOf(s)
-                            + " " + DiagLog.safeUrl(uri) + " mime=" + mime);
+                    String cd = headerCi(headers, "content-disposition");
+                    String mime = headerCi(headers, "content-type");
+                    DiagLog.log("[download]", "stage=trigger via=external-response acct="
+                            + accountOf(s) + " scheme=" + schemeOf(uri)
+                            + " mime=" + mime + " cd=" + (cd != null && !cd.isEmpty())
+                            + " url=" + DiagLog.safeUrl(uri));
                     try {
                         InputStream body = response.body;
                         if (body != null) body.close();
                     } catch (Exception ignored) {
                     }
-                    if (uri != null && !isDuplicateDownload(uri)) {
+                    if (uri != null && !isDuplicateDownload(accountOf(s), uri)) {
                         host.onDownload(accountOf(s), uri, cd, mime, urls.get(accountOf(s)));
                     }
                 }
