@@ -1394,6 +1394,15 @@ public final class GeckoEngine {
                 public GeckoResult<GeckoSession> onNewSession(@NonNull GeckoSession s,
                                                               @NonNull String uri) {
                     long accountId = accountOf(s);
+                    if (uri != null && isDownloadUri(uri)) {
+                        DiagLog.log("[download]", "stage=trigger via=popup-new-session acct="
+                                + accountId + " scheme=" + schemeOf(uri)
+                                + " url=" + DiagLog.safeUrl(uri));
+                        if (!isDuplicateDownload(accountId, uri)) {
+                            host.onDownload(accountId, uri, null, null, urls.get(accountId));
+                        }
+                        return null;
+                    }
                     GeckoSession popup = newSession(contextIdForAccount(accountId), accountId);
                     popups.computeIfAbsent(accountId, k -> new ArrayList<>()).add(popup);
                     if (accountId == currentAccountId) showSession(popup);
@@ -1420,6 +1429,25 @@ public final class GeckoEngine {
      *  按账号+URL、3s 窗口。旧版 URL 单键 10s 且命中也刷新时间戳，
      *  同链接合法重下被误杀且窗口被无限续命；blob/data 不去重
      *  （blob URL 唯一、data 合法重复、且 data 全文作键占内存）。 */
+    /** blob/data/文件扩展名//download 路径：popup 目标命中即下载接管。 */
+    private static boolean isDownloadUri(@NonNull String uri) {
+        String scheme = schemeOf(uri);
+        if ("blob".equals(scheme) || "data".equals(scheme)) return true;
+        if (!"http".equals(scheme) && !"https".equals(scheme)) return false;
+        String path = uri;
+        int q = path.indexOf('?');
+        if (q >= 0) path = path.substring(0, q);
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("/download/") || lower.endsWith("/download")) return true;
+        String[] exts = {".apk", ".zip", ".rar", ".7z", ".tar", ".gz", ".pdf",
+                ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv",
+                ".txt", ".md", ".json", ".mp3", ".mp4", ".mov", ".mkv",
+                ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".epub",
+                ".dmg", ".exe", ".msi", ".iso", ".bin"};
+        for (String ext : exts) if (lower.endsWith(ext)) return true;
+        return false;
+    }
+
     private boolean isDuplicateDownload(long accountId, @Nullable String url) {
         if (url == null || url.isEmpty()) return false;
         String scheme = schemeOf(url);
