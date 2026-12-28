@@ -3305,6 +3305,13 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onExternalDownload(long accountId, String url, String filename,
+                                           String mime, long length,
+                                           java.io.InputStream body) {
+                handleExternalDownload(accountId, url, filename, mime, length, body);
+            }
+
+            @Override
             public void onSessionCrash(long accountId) {
                 mainHandler.postDelayed(() -> {
                     if (isFinishing() || isDestroyed() || geckoEngine == null) return;
@@ -3487,6 +3494,9 @@ public class MainActivity extends AppCompatActivity {
                         case "onInterceptFailed":
                             bridge.onInterceptFailed(args.optString(0), args.optString(1),
                                     args.optString(2), args.optString(3));
+                            break;
+                        case "onIntentStart":
+                            bridge.onIntentStart(args.optString(0), args.optString(1));
                             break;
                         case "onLongPressImage":
                             bridge.onLongPressImage(args.optString(0), args.optString(1));
@@ -5319,6 +5329,7 @@ public class MainActivity extends AppCompatActivity {
     private void handleWebDownload(WebView view, long accountId, String url,
                                    String userAgent, String contentDisposition, String mimeType) {
         if (url == null || url.trim().isEmpty()) return;
+        supersedeIntentPlaceholder(accountId, "web-download");
         final String customTreeUri = store != null ? store.getDownloadTreeUri() : "";
         MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
                 url, contentDisposition, mimeType, null);
@@ -5434,11 +5445,37 @@ public class MainActivity extends AppCompatActivity {
      *  强制终态（清 session、abort 落盘、通知页面取消、收进度卡、
      *  toast 失败），进度卡绝不永久挂着。每 15s 检查并打进度日志。 */
     private void scheduleDownloadWatchdog(WebDownloadSession session) {
-        mainHandler.postDelayed(() -> {
+        long delay = "intent-waiting".equals(session.phase) ? 5000L : 15000L;
+        mainHandler.postDelayed(() -> scheduleDownloadWatchdogTick(session), delay);
+    }
+
+    private void scheduleDownloadWatchdogTick(WebDownloadSession session) {
+        mainHandler.post(() -> {
             if (session.cancelled
                     || activeWebDownloads.get(session.token) != session) return;
             long now = SystemClock.uptimeMillis();
             long idleMs = now - session.lastActivityAtMs;
+            if ("intent-waiting".equals(session.phase)) {
+                long waitedMs = now - session.startedAtMs;
+                DiagLog.log("[download]", "stage=intent-waiting acct=" + session.accountId
+                        + " waitedMs=" + waitedMs + " file=" + session.displayName);
+                if (waitedMs >= 30000L) {
+                    DiagLog.log("[download]", "stage=intent-timeout acct=" + session.accountId
+                            + " waitedMs=" + waitedMs
+                            + " reason=no-route-hit file=" + session.displayName);
+                    failDownloadTerminal(session, "intent-timeout-no-route-hit");
+                    runOnUiThread(() -> showDownloadIntentTimeoutBanner(session.displayName));
+                    return;
+                }
+                if (waitedMs >= 15000L && session.token.equals(bannerDownloadToken)) {
+                    final int secs = (int) (waitedMs / 1000L);
+                    runOnUiThread(() -> showDownloadWaitingBanner(session.token,
+                            session.displayName, secs));
+                }
+                // 意图等待期 5s 一检，横幅秒数/超时及时
+                mainHandler.postDelayed(() -> scheduleDownloadWatchdogTick(session), 5000L);
+                return;
+            }
             DiagLog.log("[download]", "stage=progress acct=" + session.accountId
                     + " phase=" + session.phase
                     + " bytes=" + session.downloadedBytes + "/" + session.totalBytes
@@ -5454,7 +5491,7 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             scheduleDownloadWatchdog(session);
-        }, 15000L);
+        });
     }
 
     /** 下载失败终态：统一清理 + UI 收尾，任何路径不得只留进度卡。 */
@@ -5645,6 +5682,94 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** 任一路真下载命中时清掉强意图占位 session（横幅随即被真
+     *  session 接管），避免占位看门狗误报超时。 */
+    private void supersedeIntentPlaceholder(long accountId, String via) {
+        for (WebDownloadSession s : activeWebDownloads.values()) {
+            if (s.accountId == accountId && "intent-waiting".equals(s.phase)) {
+                activeWebDownloads.remove(s.token);
+                s.cancelled = true;
+                DiagLog.log("[download]", "stage=intent-claimed-native acct=" + accountId
+                        + " via=" + via + " waitedMs="
+                        + (SystemClock.uptimeMillis() - s.startedAtMs)
+                        + " file=" + s.displayName);
+            }
+        }
+    }
+
+    /** 官方 onExternalResponse 流直落盘：单请求 body 流式写
+     *  pending，横幅百分比随字节更新，不整文件驻留内存。 */
+    private void handleExternalDownload(long accountId, String url, String filename,
+                                        String mime, long length,
+                                        java.io.InputStream body) {
+        supersedeIntentPlaceholder(accountId, "external-response");
+        if (body == null) {
+            DiagLog.log("[download]", "stage=external-fallback reason=no-body url="
+                    + DiagLog.safeUrl(url));
+            WebView handle = webViews != null ? webViews.get(accountId) : null;
+            handleWebDownload(handle, accountId, url, null, filename, mime);
+            return;
+        }
+        String token = UUID.randomUUID().toString();
+        MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
+                url, filename, mime, null);
+        WebDownloadSession session = new WebDownloadSession(
+                token, accountId, url, null, START_URL, filename, mime,
+                null, "", store != null ? store.getDownloadTreeUri() : "",
+                preview.fileName);
+        session.phase = "external-stream";
+        session.totalBytes = Math.max(0L, length);
+        activeWebDownloads.put(token, session);
+        DiagLog.log("[download]", "stage=external-begin acct=" + accountId
+                + " file=" + preview.fileName + " mime=" + preview.mimeType
+                + " length=" + length + " url=" + DiagLog.safeUrl(url));
+        runOnUiThread(() -> showDownloadProgressBanner(token, preview.fileName, 0L, length));
+        scheduleDownloadWatchdog(session);
+        downloadExecutor.execute(() -> {
+            try {
+                MediaDownloadHelper.Destination dest = MediaDownloadHelper.resolveDestination(
+                        url, filename, mime, null);
+                session.displayName = dest.fileName;
+                session.pending = MediaDownloadHelper.openPendingDownload(
+                        getApplicationContext(), dest, session.customTreeUri);
+                session.pending.setSourceUrl(url);
+                byte[] buf = new byte[262144];
+                int n;
+                while ((n = body.read(buf)) > 0) {
+                    if (session.cancelled) {
+                        session.pending.abort();
+                        session.pending = null;
+                        return;
+                    }
+                    session.pending.write(java.util.Arrays.copyOf(buf, n));
+                    session.downloadedBytes += n;
+                    session.lastActivityAtMs = SystemClock.uptimeMillis();
+                    notifyDownloadProgressThrottled(session, false);
+                }
+                try { body.close(); } catch (Exception ignored) {
+                }
+                if (session.downloadedBytes == 0) throw new IOException("EMPTY");
+                activeWebDownloads.remove(token);
+                MediaDownloadHelper.SavedMedia saved = session.pending.commit();
+                session.pending = null;
+                DiagLog.log("[download]", "stage=saved via=external-response acct=" + accountId
+                        + " bytes=" + session.downloadedBytes
+                        + " verified=" + saved.verifiedBytes
+                        + " file=" + saved.destination.fileName
+                        + " path=" + saved.destination.relativePath
+                        + " elapsedMs=" + (SystemClock.uptimeMillis() - session.startedAtMs));
+                runOnUiThread(() -> showDownloadSavedBanner(saved));
+            } catch (Exception e) {
+                try { body.close(); } catch (Exception ignored) {
+                }
+                DiagLog.log("[download]", "stage=fail via=external-response acct=" + accountId
+                        + " bytes=" + session.downloadedBytes
+                        + " reason=" + DiagLog.sanitize(String.valueOf(e.getMessage())));
+                failDownloadTerminal(session, "external-stream-" + e.getMessage());
+            }
+        });
+    }
+
     private final class MuseDownloadBridge {
         private final long bridgeAccountId;
 
@@ -5656,6 +5781,28 @@ public class MainActivity extends AppCompatActivity {
             this.bridgeAccountId = accountId;
         }
 
+        /** 强意图点击（下载/保存/导出）立即弹「准备下载 0%」横幅：
+         *  占位 session phase=intent-waiting，任一路命中被 supersede，
+         *  15s 显示等待秒数，30s 无命中横幅报超时原因。 */
+        @JavascriptInterface
+        public void onIntentStart(String intentId, String filename) {
+            if (intentId == null || intentId.isEmpty()
+                    || activeWebDownloads.containsKey(intentId)) return;
+            long accountId = bridgeAccountId >= 0 ? bridgeAccountId
+                    : (store != null ? store.getCurrentId() : -1L);
+            supersedeIntentPlaceholder(accountId, "new-intent");
+            String name = filename != null && !filename.isEmpty() ? filename : "";
+            WebDownloadSession session = new WebDownloadSession(
+                    intentId, accountId, "", null, START_URL, name, null,
+                    null, "", store != null ? store.getDownloadTreeUri() : "", name);
+            session.phase = "intent-waiting";
+            activeWebDownloads.put(intentId, session);
+            DiagLog.log("[download]", "stage=intent-start acct=" + accountId
+                    + " id=" + intentId + " file=" + name);
+            runOnUiThread(() -> showDownloadPreparingBanner(intentId, name));
+            scheduleDownloadWatchdog(session);
+        }
+
         /** 点击命中即弹横幅（不等首 chunk）：占位 session + 0% 横幅，
          *  onInterceptBegin 到达时复用同一 session。 */
         @JavascriptInterface
@@ -5663,6 +5810,7 @@ public class MainActivity extends AppCompatActivity {
             if (token == null || url == null || activeWebDownloads.containsKey(token)) return;
             long accountId = bridgeAccountId >= 0 ? bridgeAccountId
                     : (store != null ? store.getCurrentId() : -1L);
+            supersedeIntentPlaceholder(accountId, "intercept-start");
             MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
                     url, filename, null, null);
             WebDownloadSession session = new WebDownloadSession(
@@ -6108,6 +6256,39 @@ public class MainActivity extends AppCompatActivity {
                     + " file=" + fileName);
         }
         revealDownloadBannerAnimated();
+    }
+
+    private void showDownloadPreparingBanner(String token, String fileName) {
+        showDownloadProgressBanner(token, fileName, 0L, 0L);
+        if (textDownloadTitle != null) {
+            textDownloadTitle.setText(R.string.download_title_preparing);
+        }
+        DiagLog.log("[download]", "stage=banner percent=0 state=preparing file=" + fileName);
+    }
+
+    private void showDownloadWaitingBanner(String token, String fileName, int secs) {
+        if (downloadBanner == null || !token.equals(bannerDownloadToken)) return;
+        if (textDownloadTitle != null) {
+            textDownloadTitle.setText(getString(R.string.download_title_waiting, secs));
+        }
+        if (textDownloadSaved != null) textDownloadSaved.setText(fileName != null ? fileName : "");
+        revealDownloadBannerAnimated();
+        DiagLog.log("[download]", "stage=banner state=waiting secs=" + secs
+                + " file=" + fileName);
+    }
+
+    private void showDownloadIntentTimeoutBanner(String fileName) {
+        if (downloadBanner == null) return;
+        bannerDownloadToken = null;
+        if (textDownloadTitle != null) {
+            textDownloadTitle.setText(R.string.download_title_intent_timeout);
+        }
+        if (textDownloadSaved != null) textDownloadSaved.setText(fileName != null ? fileName : "");
+        if (downloadProgressBar != null) downloadProgressBar.setVisibility(View.GONE);
+        if (btnOpenDownload != null) btnOpenDownload.setVisibility(View.GONE);
+        revealDownloadBannerAnimated();
+        mainHandler.removeCallbacks(hideDownloadBannerRunnable);
+        mainHandler.postDelayed(hideDownloadBannerRunnable, 6000);
     }
 
     private void showDownloadSavedBanner(MediaDownloadHelper.SavedMedia saved) {
