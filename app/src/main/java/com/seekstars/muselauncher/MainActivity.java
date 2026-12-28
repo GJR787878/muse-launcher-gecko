@@ -266,6 +266,9 @@ public class MainActivity extends AppCompatActivity {
     // 全部已开账号每秒实时；绝不隐藏 view 挂后台 session。
     // 帧签名不变不更新 UI/不写盘；主题世代校验（gecko14）保留。
     private static final long PREVIEW_REALTIME_INTERVAL_MS = 1_000L;
+    // gecko37: 闪电关时低频轮转抓帧（每 tick 一个账号），小窗不失效。
+    private static final long PREVIEW_STATIC_INTERVAL_MS = 8_000L;
+    private int previewStaticRotateIndex;
     private static final long PREVIEW_SAVE_MIN_INTERVAL_MS = 15_000L;
     private final Map<Long, Long> previewFrameSig = new ConcurrentHashMap<>();
     private final Map<Long, Long> previewLastSaveAtMs = new ConcurrentHashMap<>();
@@ -425,13 +428,21 @@ public class MainActivity extends AppCompatActivity {
             // 后台 captureTab，失败 DOM 预览/静态帧），不再只刷点击窗口。
             int liveAccounts = 0;
             if (store != null && geckoEngine != null) {
+                java.util.List<Account> candidates = new java.util.ArrayList<>();
                 for (Account a : store.all()) {
                     if (a.hibernated || !geckoEngine.hasSession(a.id)) continue;
                     liveAccounts++;
-                    // gecko23: 真窗口挂载账号已实时渲染，不再抓帧；
-                    // 当前账号（主区）小窗仍抓帧，其余静态走 captureTab。
                     if (isTrueWindowMounted(a.id)) continue;
-                    captureAccountPreview(a.id, "realtime", false);
+                    candidates.add(a);
+                }
+                if (previewLiveEnabled) {
+                    for (Account a : candidates) captureAccountPreview(a.id, "realtime", false);
+                } else if (!candidates.isEmpty()) {
+                    // gecko37: 关闪电低频轮转，一 tick 一账号，失败下轮重试
+                    Account a = candidates.get(Math.floorMod(previewStaticRotateIndex++, candidates.size()));
+                    DiagLog.log("[realtime]", "static-rotate capture acct=" + a.id
+                            + " candidates=" + candidates.size());
+                    captureAccountPreview(a.id, "static-rotate", true);
                 }
             }
             DiagLog.log("[focus]", "capture-tick current=" + (store != null ? store.getCurrentId() : -1)
@@ -444,7 +455,7 @@ public class MainActivity extends AppCompatActivity {
                     + " previewMode=" + railPreviewMode
                     + " themeGen=" + previewThemeGen
                     + " state=" + previewAccountsState());
-            previewHandler.postDelayed(this, PREVIEW_REALTIME_INTERVAL_MS);
+            previewHandler.postDelayed(this, previewLiveEnabled ? PREVIEW_REALTIME_INTERVAL_MS : PREVIEW_STATIC_INTERVAL_MS);
         }
     };
 
@@ -457,8 +468,8 @@ public class MainActivity extends AppCompatActivity {
      *  抽屉遮挡、退后台都保持抓帧更新缓存（无小窗时不显示，
      *  转回横屏即是最新帧）；开关关才停。 */
     private boolean previewRealtimeShouldRun() {
-        return USE_GECKO && previewLiveEnabled
-                && !isFinishing() && !isDestroyed();
+        // gecko37: 闪电关也跑低频轮转抓帧，小窗不失效；仅销毁时停。
+        return USE_GECKO && !isFinishing() && !isDestroyed();
     }
 
     private void refreshLivePreviewButton() {
@@ -531,7 +542,7 @@ public class MainActivity extends AppCompatActivity {
 
     /** 开关开时 onPause/onStop 不停表（不考虑耗电）；仅 onDestroy 强停。 */
     private void stopPreviewRealtime(String reason, boolean force) {
-        if (!force && previewLiveEnabled) {
+        if (!force) {
             DiagLog.log("[preview]", "live-toggle keep-running reason=" + reason
                     + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS);
             return;
@@ -5472,7 +5483,7 @@ public class MainActivity extends AppCompatActivity {
                 long waitedMs = now - session.startedAtMs;
                 DiagLog.log("[download]", "stage=intent-waiting acct=" + session.accountId
                         + " waitedMs=" + waitedMs + " file=" + session.displayName);
-                if (waitedMs >= 60000L) {
+                if (waitedMs >= 180000L) {
                     DiagLog.log("[download]", "stage=intent-timeout acct=" + session.accountId
                             + " waitedMs=" + waitedMs
                             + " reason=no-route-hit file=" + session.displayName);
@@ -5480,11 +5491,7 @@ public class MainActivity extends AppCompatActivity {
                     runOnUiThread(() -> showDownloadIntentTimeoutBanner(session.displayName));
                     return;
                 }
-                if (waitedMs >= 15000L && session.token.equals(bannerDownloadToken)) {
-                    final int secs = (int) (waitedMs / 1000L);
-                    runOnUiThread(() -> showDownloadWaitingBanner(session.token,
-                            session.displayName, secs));
-                }
+                // gecko37: 一直显示百分比不要计时，等待期保持准备下载·0%
                 // 意图等待期 5s 一检，横幅秒数/超时及时
                 mainHandler.postDelayed(() -> scheduleDownloadWatchdogTick(session), 5000L);
                 return;
@@ -8341,12 +8348,12 @@ public class MainActivity extends AppCompatActivity {
         }
         badge.setText(text);
         badge.setTextColor(darkTheme ? 0xFFFFE1A8 : 0xFF8A5A00);
-        badge.setTextSize(10f);
+        badge.setTextSize(8f);
         badge.setTypeface(null, Typeface.BOLD);
-        badge.setPadding(dp(7), dp(3), dp(7), dp(3));
+        badge.setPadding(dp(4), dp(1), dp(4), dp(1));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(darkTheme ? 0xE67C4A03 : 0xE6FFF1D6);
-        bg.setCornerRadius(dp(8));
+        bg.setCornerRadius(dp(5));
         badge.setBackground(bg);
         badge.setVisibility(View.VISIBLE);
     }
