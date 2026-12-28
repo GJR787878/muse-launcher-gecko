@@ -25,7 +25,7 @@
 // createObjectURL/anchor-click/window-open/trigger/begin/end/fail。
 (function () {
   'use strict';
-  var VERSION = '2.2-multi';
+  var VERSION = '2.3-multi';
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
   var CHUNK = 245760;
