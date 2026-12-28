@@ -426,7 +426,9 @@
   }
 
   try {
+    var cspLogAt = 0;
     document.addEventListener("securitypolicyviolation", function (ev) {
+      var now = Date.now(); if (now - cspLogAt < 60000) return; cspLogAt = now;
       diag("chain", "csp-violation directive=" + (ev.violatedDirective || ev.effectiveDirective || "?") +
         " blocked=" + String(ev.blockedURI || "").slice(0, 80) + " disposition=" + (ev.disposition || "?"));
     }, true);
@@ -475,7 +477,12 @@
     }
   });
 
+  var evalCspBlocked = false;
   function evalIsolated(msg) {
+    if (evalCspBlocked) {
+      send({ type: "eval-result", id: msg.id, result: null, kind: "object", error: "eval-csp-blocked-stopped", url: safeUrl(location.href) });
+      return;
+    }
     var result = null, error = null;
     try {
       result = (0, eval)(msg.script);
@@ -484,7 +491,13 @@
           function (e) { replyIso(null, String(e && e.message || e)); });
         return;
       }
-    } catch (e) { error = String(e && e.message || e); }
+    } catch (e) {
+      error = String(e && e.message || e);
+      if (/eval|CSP|Content Security/i.test(error) && !evalCspBlocked) {
+        evalCspBlocked = true;
+        diag("chain", "eval-csp-blocked stop-retry error=" + error.slice(0, 160));
+      }
+    }
     replyIso(result, error);
     function replyIso(v, err) {
       var out, kind = typeof v;
