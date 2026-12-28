@@ -11,7 +11,7 @@
 // 全链路 [download] trigger/scheme/file/mime/bytes/fail。
 (function () {
   'use strict';
-  var VERSION = '1.0-isolated';
+  var VERSION = '1.1-isolated';
   if (window.__museDownloadModule && window.__museDownloadModule.version === VERSION) return;
 
   var CHUNK = 245760;
@@ -69,6 +69,10 @@
     if (!b) {
       dlog('stage=fail reason=bridge-missing via=' + trigger + ' scheme=' + scheme);
       return;
+    }
+    // 点击即弹横幅（不等首 chunk）：native 先建占位 session 显示 0%
+    if (beginMode === 'intercept' && typeof b.onInterceptStart === 'function') {
+      try { b.onInterceptStart(token, url, filename || ''); } catch (e) {}
     }
     var began = false;
     function begin(ct, cd, length) {
@@ -145,8 +149,35 @@
     }).catch(fail);
   }
 
-  // a[download] / blob: / data: 点击拦截（capture，先于页面 handler
-  // 与 Gecko 默认下载，避免 revoke 竞态与 downloads 事件双路）。
+  // 下载特征判定：download 属性 / blob / data / 文件扩展名 /
+  // /download 路径 / download=1 参数。普通导航不拦。
+  var FILE_EXT = /\.(apk|zip|rar|7z|tar|gz|bz2|xz|pdf|docx?|xlsx?|pptx?|csv|txt|md|json|xml|mp3|mp4|mov|mkv|avi|wav|flac|png|jpe?g|gif|webp|svg|epub|mobi|dmg|exe|msi|deb|rpm|iso|bin)(\?|#|$)/i;
+  function downloadReason(href, hasDownload) {
+    var scheme = schemeOf(href);
+    if (scheme === 'blob' || scheme === 'data') return scheme;
+    if (scheme !== 'http' && scheme !== 'https') return '';
+    if (hasDownload) return 'download-attr';
+    try {
+      var u = new URL(href, location.href);
+      if (FILE_EXT.test(u.pathname)) return 'file-ext';
+      if (/\/download(\/|$)/i.test(u.pathname)) return 'download-path';
+      if (/[?&](download|dl|attachment)=1(&|$)/i.test(u.search)) return 'download-param';
+    } catch (e) {}
+    return '';
+  }
+  var missLogCount = 0, missLogWindow = 0;
+  function logMiss(href, why) {
+    var now = Date.now();
+    if (now - missLogWindow > 60000) { missLogWindow = now; missLogCount = 0; }
+    if (++missLogCount > 20) return;
+    dlog('stage=click-miss reason=' + why + ' scheme=' + schemeOf(href) +
+      ' top=' + (window === window.top) + ' url=' + safeUrl(href));
+  }
+  function startIntercept(href, filename, via) {
+    var token = 'iso-' + Date.now().toString(36) + '-' +
+      Math.random().toString(36).slice(2, 10);
+    runDownload(token, href, filename || '', via, 'intercept');
+  }
   document.addEventListener('click', function (ev) {
     try {
       if (ev.defaultPrevented || ev.button > 0) return;
@@ -154,20 +185,37 @@
       var a = el && el.closest ? el.closest('a[href]') : null;
       if (!a) return;
       var href = a.href || '';
-      var scheme = schemeOf(href);
       var hasDownload = a.hasAttribute('download');
-      if (scheme !== 'blob' && scheme !== 'data' && !hasDownload) return;
-      if (scheme !== 'blob' && scheme !== 'data' &&
-          scheme !== 'http' && scheme !== 'https') return;
+      var reason = downloadReason(href, hasDownload);
+      if (!reason) { logMiss(href, 'no-download-feature'); return; }
       ev.preventDefault();
       ev.stopPropagation();
-      var filename = hasDownload ? (a.getAttribute('download') || '') : '';
-      var token = 'iso-' + Date.now().toString(36) + '-' +
-        Math.random().toString(36).slice(2, 10);
-      runDownload(token, href, filename, 'click-intercept', 'intercept');
+      dlog('stage=click-hit reason=' + reason + ' scheme=' + schemeOf(href) +
+        ' top=' + (window === window.top) + ' trusted=' + !!ev.isTrusted +
+        ' url=' + safeUrl(href));
+      startIntercept(href, hasDownload ? (a.getAttribute('download') || '') : '',
+        'click-intercept-' + reason);
     } catch (e) {
       dlog('stage=fail reason=click-handler ' + (e && e.message));
     }
+  }, true);
+  // form 提交到下载地址（GET/POST 附件导出常见）
+  document.addEventListener('submit', function (ev) {
+    try {
+      var f = ev.target;
+      var action = f && f.action ? f.action : '';
+      var reason = downloadReason(action, false);
+      if (!reason) return;
+      if (String(f.method || 'get').toLowerCase() !== 'get') {
+        dlog('stage=click-miss reason=form-post-not-intercepted url=' + safeUrl(action));
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      dlog('stage=click-hit reason=form-' + reason + ' top=' + (window === window.top) +
+        ' url=' + safeUrl(action));
+      startIntercept(action, '', 'form-intercept-' + reason);
+    } catch (e) {}
   }, true);
 
   // 长按图片保存：600ms 按住 img 且位移 <12px 触发，回 native 弹菜单。
@@ -215,7 +263,14 @@
     run: function (token, url, filename) {
       runDownload(String(token || ''), String(url || ''),
         String(filename || ''), 'native-control', 'control');
-    }
+    },
+    // 页面世界 hook（window.open / 程序化 a.click）转来的下载意图，
+    // 在本 frame 隔离世界 fetch（blob 归属 frame 正确）。
+    runIntercept: function (url, filename, via) {
+      startIntercept(String(url || ''), String(filename || ''),
+        String(via || 'page-intent'));
+    },
+    downloadReason: downloadReason
   };
   dlog('stage=module-loaded version=' + VERSION +
     ' top=' + (window === window.top));
