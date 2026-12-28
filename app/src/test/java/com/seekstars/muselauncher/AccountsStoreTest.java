@@ -272,7 +272,7 @@ public class AccountsStoreTest {
 
         s1.setDarkTheme(false);
         AccountsStore s2 = new AccountsStore(kv);
-        org.junit.Assert.assertFalse(s2.isDarkTheme());
+        assertTrue(s2.isDarkTheme()); // gecko26 强制夜间
 
         s2.setDarkTheme(true);
         AccountsStore s3 = new AccountsStore(kv);
