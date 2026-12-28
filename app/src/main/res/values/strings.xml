@@ -25,6 +25,9 @@
     <string name="toast_download_started">Download started</string>
     <string name="toast_downloading">Downloading: %s</string>
     <string name="download_title_active">Downloading</string>
+    <string name="download_title_preparing">Preparing download · 0%</string>
+    <string name="download_title_waiting">Waiting for file · %ds</string>
+    <string name="download_title_intent_timeout">Download timed out: no file received</string>
     <string name="download_title_active_bytes">Downloading · %s</string>
     <string name="download_title_active_percent">Downloading · %1$d%% · %2$s / %3$s</string>
     <string name="download_title_active_ratio">Downloading · %1$s / %2$s</string>
